@@ -158,7 +158,11 @@ func startTray(ctx context.Context) {
 			tooltip := "mwPWDTT_windows — Отключён"
 			if st.TunnelState == "connected" {
 				if st.ProxyMode {
-					tooltip = fmt.Sprintf("mwPWDTT_windows — Подключён (SOCKS5 :%d)", port)
+					if st.ProxyClientActive {
+						tooltip = fmt.Sprintf("mwPWDTT_windows — Подключён (SOCKS5 :%d · клиент активен)", port)
+					} else {
+						tooltip = fmt.Sprintf("mwPWDTT_windows — Подключён (SOCKS5 :%d · ожидание клиента)", port)
+					}
 				} else if st.SplitEnabled {
 					tooltip = "mwPWDTT_windows — Подключён (Split Tunnel)"
 				} else {

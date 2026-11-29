@@ -42,9 +42,10 @@ type AppSettings struct {
 
 // TrayState — актуальное состояние приложения для синхронизации контекстного меню трея.
 type TrayState struct {
-	TunnelState    string `json:"tunnelState"`
-	ProxyMode      bool   `json:"proxyMode"`
-	ProxyPort      int    `json:"proxyPort"`
-	SplitEnabled   bool   `json:"splitEnabled"`
-	SplitSupported bool   `json:"splitSupported"`
+	TunnelState       string `json:"tunnelState"`
+	ProxyMode         bool   `json:"proxyMode"`
+	ProxyPort         int    `json:"proxyPort"`
+	ProxyClientActive bool   `json:"proxyClientActive,omitempty"`
+	SplitEnabled      bool   `json:"splitEnabled"`
+	SplitSupported    bool   `json:"splitSupported"`
 }

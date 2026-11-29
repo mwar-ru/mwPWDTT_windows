@@ -17,8 +17,10 @@ func TestSelectTrayIconVariant(t *testing.T) {
 	}{
 		{"idle_default", TrayState{TunnelState: "idle"}, TrayIconIdle},
 		{"idle_proxy_direct", TrayState{TunnelState: "idle", ProxyMode: true}, TrayIconProxyDirect},
+		{"idle_proxy_direct_even_if_client_active", TrayState{TunnelState: "idle", ProxyMode: true, ProxyClientActive: true}, TrayIconProxyDirect},
 		{"connecting", TrayState{TunnelState: "connecting", ProxyMode: true}, TrayIconConnecting},
-		{"connected_proxy_vpn", TrayState{TunnelState: "connected", ProxyMode: true}, TrayIconProxyVPN},
+		{"connected_proxy_vpn_waiting_client", TrayState{TunnelState: "connected", ProxyMode: true, ProxyClientActive: false}, TrayIconProxyVPNIdle},
+		{"connected_proxy_vpn_client_active", TrayState{TunnelState: "connected", ProxyMode: true, ProxyClientActive: true}, TrayIconProxyVPN},
 		{"connected_split_vpn", TrayState{TunnelState: "connected", SplitSupported: true, SplitEnabled: true}, TrayIconSplitVPN},
 		{"connected_global_vpn", TrayState{TunnelState: "connected", SplitSupported: true, SplitEnabled: false}, TrayIconGlobalVPN},
 	}
@@ -30,7 +32,6 @@ func TestSelectTrayIconVariant(t *testing.T) {
 }
 
 func TestBuildTrayIconsProducesValidMultiPNGICO(t *testing.T) {
-	// Create a dummy 64x64 source PNG
 	src := image.NewNRGBA(image.Rect(0, 0, 64, 64))
 	for y := 0; y < 64; y++ {
 		for x := 0; x < 64; x++ {
@@ -47,6 +48,7 @@ func TestBuildTrayIconsProducesValidMultiPNGICO(t *testing.T) {
 	variants := []TrayIconVariant{
 		TrayIconProxyDirect,
 		TrayIconConnecting,
+		TrayIconProxyVPNIdle,
 		TrayIconProxyVPN,
 		TrayIconSplitVPN,
 		TrayIconGlobalVPN,

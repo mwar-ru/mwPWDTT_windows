@@ -3,9 +3,10 @@ package backend
 import "sync"
 
 var (
-	trayStateMu      sync.Mutex
-	trayStateHandler func(TrayState)
-	lastTrayState    *TrayState
+	trayStateMu       sync.Mutex
+	trayStateHandler  func(TrayState)
+	lastTrayState     *TrayState
+	proxyClientActive bool
 )
 
 // SetTrayStateHandler registers a callback (used by main_windows.go) that updates
@@ -16,6 +17,7 @@ func SetTrayStateHandler(fn func(TrayState)) {
 	var pending *TrayState
 	if lastTrayState != nil {
 		cp := *lastTrayState
+		cp.ProxyClientActive = proxyClientActive
 		pending = &cp
 	}
 	trayStateMu.Unlock()
@@ -28,6 +30,7 @@ func SetTrayStateHandler(fn func(TrayState)) {
 // UpdateTrayState is called from the Wails frontend whenever tunnel or mode state changes.
 func (a *App) UpdateTrayState(st TrayState) {
 	trayStateMu.Lock()
+	st.ProxyClientActive = proxyClientActive
 	cp := st
 	lastTrayState = &cp
 	fn := trayStateHandler
@@ -35,6 +38,29 @@ func (a *App) UpdateTrayState(st TrayState) {
 
 	if fn != nil {
 		fn(st)
+	}
+}
+
+// SetProxyClientActive updates whether an external SOCKS5 client (e.g. mihomo) is
+// currently using the local SOCKS5 proxy, immediately refreshing the tray icon.
+func SetProxyClientActive(active bool) {
+	trayStateMu.Lock()
+	if proxyClientActive == active {
+		trayStateMu.Unlock()
+		return
+	}
+	proxyClientActive = active
+	var pending *TrayState
+	if lastTrayState != nil {
+		lastTrayState.ProxyClientActive = active
+		cp := *lastTrayState
+		pending = &cp
+	}
+	fn := trayStateHandler
+	trayStateMu.Unlock()
+
+	if fn != nil && pending != nil {
+		fn(*pending)
 	}
 }
 

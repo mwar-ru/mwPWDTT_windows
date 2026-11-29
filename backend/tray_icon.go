@@ -15,6 +15,7 @@ const (
 	TrayIconIdle TrayIconVariant = iota
 	TrayIconProxyDirect
 	TrayIconConnecting
+	TrayIconProxyVPNIdle
 	TrayIconProxyVPN
 	TrayIconSplitVPN
 	TrayIconGlobalVPN
@@ -25,7 +26,10 @@ func SelectTrayIconVariant(st TrayState) TrayIconVariant {
 	switch st.TunnelState {
 	case "connected":
 		if st.ProxyMode {
-			return TrayIconProxyVPN
+			if st.ProxyClientActive {
+				return TrayIconProxyVPN
+			}
+			return TrayIconProxyVPNIdle
 		}
 		if st.SplitSupported && st.SplitEnabled {
 			return TrayIconSplitVPN
@@ -62,7 +66,14 @@ var trayVariantStyles = map[TrayIconVariant]trayBadgeStyle{
 		hasDot:    true,
 		dotColor:  color.NRGBA{R: 251, G: 191, B: 36, A: 255},
 	},
-	// Vivid violet ring + glowing dot when connected in mihomo SOCKS5 VPN mode
+	// Vivid violet ring + neutral grey dot when VPN is connected in SOCKS5 mode, waiting for client (mihomo)
+	TrayIconProxyVPNIdle: {
+		ringColor: color.NRGBA{R: 139, G: 92, B: 246, A: 255},
+		ringWidth: 0.085,
+		hasDot:    true,
+		dotColor:  color.NRGBA{R: 156, G: 163, B: 175, A: 255},
+	},
+	// Vivid violet ring + glowing violet dot when connected in mihomo SOCKS5 VPN mode with active client
 	TrayIconProxyVPN: {
 		ringColor: color.NRGBA{R: 139, G: 92, B: 246, A: 255},
 		ringWidth: 0.085,

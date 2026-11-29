@@ -42,6 +42,13 @@ type socks5Server struct {
 	closersMu sync.Mutex
 	closed    bool
 	closers   map[io.Closer]struct{}
+
+	activityMu       sync.Mutex
+	activeClients    int
+	clientActive     bool
+	idleTimer        *time.Timer
+	idleGrace        time.Duration
+	onClientActiveFn func(bool)
 }
 
 func startSocks5Server(listenAddr string, dialer tunnelDialer) (*socks5Server, error) {
@@ -60,6 +67,7 @@ func startSocks5Server(listenAddr string, dialer tunnelDialer) (*socks5Server, e
 		ctx:        ctx,
 		cancel:     cancel,
 		closers:    make(map[io.Closer]struct{}),
+		idleGrace:  8 * time.Second,
 	}
 	s.wg.Add(1)
 	go s.acceptLoop()
@@ -67,6 +75,97 @@ func startSocks5Server(listenAddr string, dialer tunnelDialer) (*socks5Server, e
 }
 
 func (s *socks5Server) Addr() string { return s.ln.Addr().String() }
+
+func (s *socks5Server) SetOnClientActive(fn func(bool)) {
+	s.activityMu.Lock()
+	s.onClientActiveFn = fn
+	active := s.clientActive
+	s.activityMu.Unlock()
+	if fn != nil {
+		fn(active)
+	}
+}
+
+func (s *socks5Server) setIdleGrace(d time.Duration) {
+	s.activityMu.Lock()
+	s.idleGrace = d
+	s.activityMu.Unlock()
+}
+
+func (s *socks5Server) noteClientConnected() {
+	s.activityMu.Lock()
+	s.activeClients++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+	changed := !s.clientActive
+	s.clientActive = true
+	fn := s.onClientActiveFn
+	s.activityMu.Unlock()
+
+	if changed && fn != nil {
+		fn(true)
+	}
+}
+
+func (s *socks5Server) noteClientDisconnected() {
+	s.activityMu.Lock()
+	if s.activeClients > 0 {
+		s.activeClients--
+	}
+	if s.activeClients > 0 {
+		s.activityMu.Unlock()
+		return
+	}
+	grace := s.idleGrace
+	if grace <= 0 {
+		changed := s.clientActive
+		s.clientActive = false
+		fn := s.onClientActiveFn
+		s.activityMu.Unlock()
+		if changed && fn != nil {
+			fn(false)
+		}
+		return
+	}
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+	}
+	s.idleTimer = time.AfterFunc(grace, func() {
+		s.activityMu.Lock()
+		if s.activeClients > 0 || !s.clientActive {
+			s.idleTimer = nil
+			s.activityMu.Unlock()
+			return
+		}
+		s.clientActive = false
+		s.idleTimer = nil
+		fn := s.onClientActiveFn
+		s.activityMu.Unlock()
+		if fn != nil {
+			fn(false)
+		}
+	})
+	s.activityMu.Unlock()
+}
+
+func (s *socks5Server) resetClientActivity() {
+	s.activityMu.Lock()
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+	s.activeClients = 0
+	changed := s.clientActive
+	s.clientActive = false
+	fn := s.onClientActiveFn
+	s.activityMu.Unlock()
+
+	if changed && fn != nil {
+		fn(false)
+	}
+}
 
 func (s *socks5Server) getDialer() tunnelDialer {
 	s.dialerMu.RLock()
@@ -133,6 +232,7 @@ func (s *socks5Server) Close() error {
 	s.cancel()
 	err := s.ln.Close()
 	s.closeActiveConns(true)
+	s.resetClientActivity()
 
 	done := make(chan struct{})
 	go func() {
@@ -175,6 +275,9 @@ func (s *socks5Server) handleConn(c net.Conn) {
 	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
 		return
 	}
+	s.noteClientConnected()
+	defer s.noteClientDisconnected()
+
 	methods := make([]byte, hdr[1])
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return

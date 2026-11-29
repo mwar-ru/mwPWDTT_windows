@@ -63,6 +63,7 @@ func (w *WG) SyncProxyStandby(enabled bool, port int) error {
 		if err != nil {
 			return err
 		}
+		srv.SetOnClientActive(SetProxyClientActive)
 		w.activeSocks = srv
 		return nil
 	}
@@ -71,6 +72,7 @@ func (w *WG) SyncProxyStandby(enabled bool, port int) error {
 	if err != nil {
 		return err
 	}
+	srv.SetOnClientActive(SetProxyClientActive)
 	w.activeSocks = srv
 	return nil
 }
@@ -161,6 +163,7 @@ func (w *WG) applyProxy(conf string, logf wgLogFunc) error {
 			w.closeProxyDeviceLocked()
 			return err
 		}
+		srv.SetOnClientActive(SetProxyClientActive)
 		w.activeSocks = srv
 	}
 	w.proxyActive = true
