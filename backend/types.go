@@ -14,6 +14,19 @@ type ConnectParams struct {
 	ProxyMode      bool     `json:"proxyMode,omitempty"`      // локальный SOCKS5-прокси (для mihomo)
 	ProxyPort      int      `json:"proxyPort,omitempty"`      // порт SOCKS5 (по умолчанию 10808)
 	StartMinimized bool     `json:"startMinimized,omitempty"` // запускать свёрнутым в трей
+	Mode           string   `json:"mode,omitempty"`           // "" / "wdtt" или "zapret"
+	ZapretDir      string   `json:"zapretDir,omitempty"`      // кастомная папка zapret (опционально)
+	ZapretStrategy string   `json:"zapretStrategy,omitempty"` // имя .bat стратегии, напр. "general (ALT).bat"
+}
+
+// ZapretInfo — состояние внешней папки zapret-discord-youtube и список доступных .bat стратегий.
+type ZapretInfo struct {
+	ResolvedDir string   `json:"resolvedDir"`
+	CustomDir   string   `json:"customDir"`
+	Found       bool     `json:"found"`
+	WinwsPath   string   `json:"winwsPath"`
+	Strategies  []string `json:"strategies"`
+	Selected    string   `json:"selected"`
 }
 
 // ProfileData — данные сервера, хранятся в ~/.config/pwdtt/servers/<name>.json.
@@ -38,6 +51,8 @@ type AppSettings struct {
 	ProxyMode      bool   `json:"proxyMode,omitempty"`      // локальный SOCKS5-прокси (для mihomo)
 	ProxyPort      int    `json:"proxyPort,omitempty"`      // порт SOCKS5
 	StartMinimized bool   `json:"startMinimized,omitempty"` // запускать свёрнутым в трей
+	ZapretDir      string `json:"zapretDir,omitempty"`      // кастомный путь к папке zapret
+	ZapretStrategy string `json:"zapretStrategy,omitempty"` // выбранная .bat стратегия zapret
 }
 
 // TrayState — актуальное состояние приложения для синхронизации контекстного меню трея.

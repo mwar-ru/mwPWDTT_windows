@@ -1,3 +1,5 @@
+export const ZAPRET_SERVER_ID = '__zapret_default__';
+
 export interface Server {
   id: string;
   name: string;
@@ -8,6 +10,16 @@ export interface Server {
   icon?: string;
   hashes?: [string, string, string, string];
   power?: number;
+  kind?: 'wdtt' | 'zapret';
+}
+
+export interface ZapretInfo {
+  resolvedDir: string;
+  customDir: string;
+  found: boolean;
+  winwsPath: string;
+  strategies: string[];
+  selected: string;
 }
 
 export interface AppSettings {
@@ -19,6 +31,8 @@ export interface AppSettings {
   proxyPort?: number;
   autoConnect?: boolean;
   startMinimized?: boolean;
+  zapretDir?: string;
+  zapretStrategy?: string;
 }
 
 export type TunnelState = 'idle' | 'connecting' | 'connected' | 'disconnecting';

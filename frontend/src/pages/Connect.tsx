@@ -1,11 +1,12 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type React from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   IconCloverFilled, IconPlus, IconChevronUp, IconPencil,
   IconFlameFilled, IconShieldFilled, IconLayoutGridFilled, IconCloudFilled, IconBrandSpeedtest,
   IconStarFilled, IconHeartFilled, IconBoltFilled, IconRocket,
   IconCrownFilled, IconDiamondFilled, IconLeafFilled, IconSnowflake,
-  IconServer, IconGlobe, IconLockFilled, IconWifi,
+  IconServer, IconGlobe, IconLockFilled, IconWifi, IconSettings2,
 } from '@tabler/icons-react';
 import AddServer from '../modals/Add-server';
 import EditServer from '../modals/Edit-server';
@@ -16,7 +17,8 @@ import { toastStore } from '../lib/stores/toastStore';
 import { logStore } from '../lib/stores/logStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { SaveProfile } from '../../wailsjs/go/backend/App';
-import type { Server, TunnelState } from '../lib/types';
+import type { Server, TunnelState, ZapretInfo } from '../lib/types';
+import { ZAPRET_SERVER_ID } from '../lib/types';
 import { Connect as WailsConnect, Disconnect as WailsDisconnect, ListProfiles } from '../../wailsjs/go/backend/App';
 import shapeLight from '../assets/shape-light.png';
 import shapeDark from '../assets/shape-dark.png';
@@ -25,6 +27,39 @@ import { splitTunnelApi } from '../lib/splitTunnelApi';
 import { enterProxyMode, leaveProxyMode, onProxyReconnect } from '../lib/utils/proxyModeGuard';
 
 import './Connect.css';
+
+type WailsZapretExt = {
+  GetZapretInfo?: () => Promise<ZapretInfo>;
+  SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
+};
+
+function getZapretExt(): WailsZapretExt | undefined {
+  return (window as unknown as { go?: { backend?: { App?: WailsZapretExt } } })?.go?.backend?.App;
+}
+
+const DEFAULT_ZAPRET_STRATEGIES = [
+  'general (ALT).bat',
+  'general (ALT2).bat',
+  'general (ALT3).bat',
+  'general (ALT4).bat',
+  'general (ALT5).bat',
+  'general (FAKE TLS AUTO).bat',
+  'general (FAKE TLS AUTO ALT).bat',
+  'general (MGTS).bat',
+  'general.bat',
+];
+
+function makeZapretServer(strategy?: string): Server {
+  const cleanStrat = (strategy || 'general (ALT).bat').replace(/\.bat$/i, '');
+  return {
+    id: ZAPRET_SERVER_ID,
+    name: `Zapret · ${cleanStrat}`,
+    host: 'zapret://local',
+    password: '',
+    icon: 'bolt',
+    kind: 'zapret',
+  };
+}
 
 const SERVER_ICONS: { key: string; render: (size: number) => React.ReactNode }[] = [
   { key: 'clover',     render: s => <IconCloverFilled size={s} /> },
@@ -121,48 +156,107 @@ function PowerButton({ theme, tunnelState, isActive, isSpinning, linkFlash, sele
   );
 }
 
-function ServerSelector({ servers, selected, listOpen, onToggleList, onSelect, onIconClick, onEdit }: {
+function ServerSelector({
+  servers, selected, listOpen, onToggleList, onSelect, onIconClick, onEdit,
+  isZapret, zapretStrategies, zapretStrategy, zapretFound, onChangeZapretStrategy, onOpenZapretSettings,
+}: {
   servers: Server[]; selected: Server | null; listOpen: boolean;
   onToggleList: () => void; onSelect: (s: Server) => void;
   onIconClick: (e: React.MouseEvent, s: Server) => void; onEdit: (s: Server) => void;
+  isZapret: boolean; zapretStrategies: string[]; zapretStrategy: string; zapretFound: boolean;
+  onChangeZapretStrategy: (strat: string) => void; onOpenZapretSettings: () => void;
 }) {
   return (
     <div className="status-bar">
+      {isZapret && !listOpen && (
+        <div className="zapret-bar">
+          <span className="zapret-bar-label" title={zapretFound ? 'winws.exe найден' : 'Укажите папку zapret в настройках'}>
+            <span className={`zapret-dot${zapretFound ? ' zapret-dot--ok' : ''}`} />
+            Стратегия:
+          </span>
+          <select
+            className="zapret-select"
+            aria-label="Стратегия Zapret"
+            value={zapretStrategy}
+            onChange={e => onChangeZapretStrategy(e.target.value)}
+          >
+            {zapretStrategies.map(st => (
+              <option key={st} value={st}>
+                {st.replace(/\.bat$/i, '')}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="zapret-cfg-btn"
+            onClick={onOpenZapretSettings}
+            title="Настроить папку Zapret"
+            aria-label="Настроить папку Zapret"
+          >
+            <IconSettings2 size={15} stroke={2} />
+          </button>
+        </div>
+      )}
+
       {listOpen && servers.length > 0 && (
         <div className="server-list">
-          {servers.map(s => (
-            <div
-              key={s.id}
-              className={`server-item${s.id === selected?.id ? ' server-item--active' : ''}`}
-              style={{ cursor: 'pointer' }}
-              role="button"
-              tabIndex={0}
-              onClick={() => onSelect(s)}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelect(s); }}
-            >
-              <button type="button" className="server-icon-btn" onClick={(e) => { e.stopPropagation(); onIconClick(e, s); }} aria-label="Выбрать иконку">
-                <ServerIcon iconKey={s.icon} size={20} />
-              </button>
-              <span className="status-name">
-                {s.name}
-              </span>
-              {s.ping != null && (
-                <span className="status-ping">
-                  <span className="ping-dot" style={{ background: pingColor(s.ping) }} />
-                  {s.ping}
+          {servers.map(s => {
+            const builtInZapret = s.id === ZAPRET_SERVER_ID || s.kind === 'zapret';
+            return (
+              <div
+                key={s.id}
+                className={`server-item${s.id === selected?.id ? ' server-item--active' : ''}`}
+                style={{ cursor: 'pointer' }}
+                role="button"
+                tabIndex={0}
+                onClick={() => onSelect(s)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelect(s); }}
+              >
+                <button
+                  type="button"
+                  className="server-icon-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!builtInZapret) onIconClick(e, s);
+                  }}
+                  aria-label="Выбрать иконку"
+                >
+                  <ServerIcon iconKey={s.icon} size={20} />
+                </button>
+                <span className="status-name">
+                  {s.name}
                 </span>
-              )}
-              <button type="button" className="server-edit-btn" onClick={(e) => { e.stopPropagation(); onEdit(s); }} aria-label="Редактировать">
-                <IconPencil size={15} stroke={2} />
-              </button>
-            </div>
-          ))}
+                {builtInZapret && (
+                  <span className="zapret-tag">DPI</span>
+                )}
+                {s.ping != null && (
+                  <span className="status-ping">
+                    <span className="ping-dot" style={{ background: pingColor(s.ping) }} />
+                    {s.ping}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="server-edit-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (builtInZapret) onOpenZapretSettings();
+                    else onEdit(s);
+                  }}
+                  aria-label={builtInZapret ? 'Настройки Zapret' : 'Редактировать'}
+                >
+                  {builtInZapret ? <IconSettings2 size={15} stroke={2} /> : <IconPencil size={15} stroke={2} />}
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
       <button type="button" className={`status-server${!selected ? ' status-server--empty' : ''}`} onClick={onToggleList}>
         <ServerIcon iconKey={selected?.icon} size={20} />
         <span className="status-name">{selected ? selected.name : 'Нет серверов'}</span>
+        {isZapret && <span className="zapret-tag">DPI</span>}
         {selected?.ping != null && (
           <span className="status-ping">
             <span className="ping-dot" style={{ background: pingColor(selected.ping) }} />
@@ -209,14 +303,53 @@ function IconPicker({ iconMenu, onPick, onClose }: {
 }
 
 export default function Connect() {
+  const navigate = useNavigate();
   const [servers, setServers] = useState<Server[]>(() => serverStore.getAll());
-  const [selected, setSelected] = useState<Server | null>(() => {
-    const all = serverStore.getAll();
-    if (all.length === 0) return null;
+  const [zapretStrategy, setZapretStrategy] = useState<string>(
+    () => settingsStore.get().zapretStrategy || 'general (ALT).bat',
+  );
+  const [zapretStrategies, setZapretStrategies] = useState<string[]>(DEFAULT_ZAPRET_STRATEGIES);
+  const [zapretFound, setZapretFound] = useState<boolean>(false);
+
+  const zapretServer = useMemo(() => makeZapretServer(zapretStrategy), [zapretStrategy]);
+  const allServers = useMemo(() => [zapretServer, ...servers], [zapretServer, servers]);
+
+  const [selectedId, setSelectedId] = useState<string>(() => {
     const lastId = serverStore.getLastSelectedId();
-    return all.find(s => s.id === lastId) ?? all[0];
+    const saved = serverStore.getAll();
+    if (lastId === ZAPRET_SERVER_ID) return ZAPRET_SERVER_ID;
+    if (lastId && saved.some(s => s.id === lastId)) return lastId;
+    return ZAPRET_SERVER_ID;
   });
+
+  const selected = useMemo(
+    () => allServers.find(s => s.id === selectedId) ?? zapretServer,
+    [allServers, selectedId, zapretServer],
+  );
+  const isZapret = selected.id === ZAPRET_SERVER_ID || selected.kind === 'zapret';
+
   const [listOpen, setListOpen] = useState(false);
+
+  const refreshZapretInfo = useCallback(async () => {
+    try {
+      const fn = getZapretExt()?.GetZapretInfo;
+      if (!fn) return;
+      const info = await fn();
+      setZapretFound(!!info.found);
+      if (Array.isArray(info.strategies) && info.strategies.length > 0) {
+        setZapretStrategies(info.strategies);
+      }
+      if (info.selected) {
+        setZapretStrategy(info.selected);
+      }
+    } catch {
+      // ignore outside Wails
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshZapretInfo();
+  }, [refreshZapretInfo]);
 
   useEffect(() => {
     ListProfiles().then(profiles => {
@@ -240,18 +373,14 @@ export default function Connect() {
       }
       if (changed) {
         setServers(serverStore.getAll());
-        const all = serverStore.getAll();
-        if (all.length > 0) setSelected(prev => prev ?? all[0]);
       }
-
     }).catch(() => {});
   }, []);
 
-  // tunnelState из глобального store — переживает смену роута
   const [tunnelState, setTunnelState] = useState<TunnelState>(() => tunnelStore.get());
   useEffect(() => tunnelStore.subscribe(setTunnelState), []);
-  const [theme, setTheme] = useState(() => themeStore.get());
-  useEffect(() => themeStore.subscribe(setTheme), []);
+  const [theme, setTheme] = useState(() => themeStore.getResolved());
+  useEffect(() => themeStore.subscribe(() => setTheme(themeStore.getResolved())), []);
 
   const selectedRef = useRef(selected);
   const tunnelStateRef = useRef(tunnelState);
@@ -262,7 +391,7 @@ export default function Connect() {
   });
 
   useEffect(() => {
-    serverStore.setLastSelectedId(selected?.id ?? null);
+    serverStore.setLastSelectedId(selected?.id ?? ZAPRET_SERVER_ID);
   }, [selected?.id]);
 
   const [addServerOpen, setAddServerOpen] = useState(false);
@@ -285,7 +414,6 @@ export default function Connect() {
         const h4 = consumed.hashes.slice(0, 4);
         const padded: [string,string,string,string] = [h4[0]??'', h4[1]??'', h4[2]??'', h4[3]??''];
 
-        // Генерируем уникальное имя: "Сервер 1", "Сервер 2", ...
         const existingNames = serverStore.getAll().map(s => s.name);
         let autoName = consumed.name || 'Сервер';
         if (autoName === 'Server') autoName = 'Сервер';
@@ -308,7 +436,7 @@ export default function Connect() {
           power: consumed.workers,
         });
         setServers(serverStore.getAll());
-        setSelected({ ...s });
+        setSelectedId(s.id);
         setLinkFlash(true);
         if (linkFlashTimerRef.current) clearTimeout(linkFlashTimerRef.current);
         linkFlashTimerRef.current = setTimeout(() => setLinkFlash(false), 800);
@@ -326,9 +454,35 @@ export default function Connect() {
   const doConnect = async () => {
     const cur = selectedRef.current;
     if (!cur) return;
-    if (tunnelState !== 'idle') return;
-    if (connectingRef.current) return; // guard от двойного клика
+    if (tunnelStore.get() !== 'idle') return;
+    if (connectingRef.current) return;
     connectingRef.current = true;
+
+    const s = settingsStore.get();
+    const curIsZapret = cur.id === ZAPRET_SERVER_ID || cur.kind === 'zapret';
+
+    if (curIsZapret) {
+      tunnelStore.set('connecting');
+      logStore.clear();
+      try {
+        await WailsConnect({
+          mode: 'zapret',
+          zapretDir: s.zapretDir || '',
+          zapretStrategy: s.zapretStrategy || zapretStrategy,
+          proxyMode: !!s.proxyMode,
+          proxyPort: s.proxyPort || 10808,
+        } as never);
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        logStore.push('ERROR', msg);
+        toastStore.show(msg, 6000);
+        tunnelStore.set('idle');
+      } finally {
+        connectingRef.current = false;
+      }
+      return;
+    }
+
     const hashes = (cur.hashes ?? []).filter(h => h.trim());
     if (hashes.length === 0) {
       toastStore.show('Добавьте хеши в профиле сервера');
@@ -340,16 +494,17 @@ export default function Connect() {
     try {
       const workers = cur.power || Math.max(9, hashes.length * 9);
       await WailsConnect({
+        mode: 'wdtt',
         peerAddr: cur.host,
         password: cur.password,
         hashes,
         deviceId: cur.deviceId,
         workers,
         captchaMode: 'auto',
-        obfsMode: settingsStore.get().obfsMode || 'audio',
-        turnTcp: settingsStore.get().turnTcp || false,
-        proxyMode: !!settingsStore.get().proxyMode,
-        proxyPort: settingsStore.get().proxyPort || 10808,
+        obfsMode: s.obfsMode || 'audio',
+        turnTcp: s.turnTcp || false,
+        proxyMode: !!s.proxyMode,
+        proxyPort: s.proxyPort || 10808,
       } as never);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -364,24 +519,68 @@ export default function Connect() {
   const reconnectAtRef = useRef(0);
 
   const handleTunnel = async () => {
-    if (!selectedRef.current) return;
+    const cur = selectedRef.current;
+    if (!cur) return;
+    const curIsZapret = cur.id === ZAPRET_SERVER_ID || cur.kind === 'zapret';
     if (tunnelState === 'idle') {
-      if (Date.now() < reconnectAtRef.current) {
+      if (!curIsZapret && Date.now() < reconnectAtRef.current) {
         const secs = Math.ceil((reconnectAtRef.current - Date.now()) / 1000);
         toastStore.show(`Подождите ${secs} сек.`, 2000);
         return;
       }
-      toastStore.show('Убедитесь что другие VPN отключены', 4000);
+      if (!curIsZapret) {
+        toastStore.show('Убедитесь что другие VPN отключены', 4000);
+      }
       await doConnect();
     } else if (tunnelState === 'connected' || tunnelState === 'connecting') {
       tunnelStore.set('disconnecting');
       try {
         await WailsDisconnect();
       } catch {
-        // игнорируем ошибку disconnect
+        // ignore
       } finally {
         tunnelStore.set('idle');
-        reconnectAtRef.current = Date.now() + 4000;
+        if (!curIsZapret) {
+          reconnectAtRef.current = Date.now() + 4000;
+        }
+      }
+    }
+  };
+
+  const handleSelectServer = async (s: Server) => {
+    const prevId = selected?.id;
+    setSelectedId(s.id);
+    setListOpen(false);
+    if (prevId !== s.id && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting')) {
+      tunnelStore.set('disconnecting');
+      try {
+        await WailsDisconnect();
+      } catch {
+        // ignore
+      } finally {
+        tunnelStore.set('idle');
+        toastStore.show(`Предыдущее подключение остановлено. Выбран: ${s.name}`, 3000);
+      }
+    }
+  };
+
+  const handleChangeZapretStrategy = async (nextStrat: string) => {
+    setZapretStrategy(nextStrat);
+    const curSettings = settingsStore.get();
+    settingsStore.save({ ...curSettings, zapretStrategy: nextStrat });
+    try {
+      await getZapretExt()?.SetZapretConfig?.(curSettings.zapretDir || '', nextStrat);
+    } catch {
+      // ignore
+    }
+    if (isZapret && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting')) {
+      pendingReconnectRef.current = true;
+      tunnelStore.set('disconnecting');
+      toastStore.show(`Перезапуск Zapret со стратегией ${nextStrat.replace(/\.bat$/i, '')}...`, 2800);
+      try {
+        await WailsDisconnect();
+      } finally {
+        tunnelStore.set('idle');
       }
     }
   };
@@ -389,21 +588,20 @@ export default function Connect() {
   const handleAdd = (data: Omit<Server, 'id'>) => {
     const s = serverStore.add(data);
     setServers(serverStore.getAll());
-    setSelected(s);
+    setSelectedId(s.id);
   };
 
   const handleSave = (server: Server) => {
     serverStore.update(server);
     const all = serverStore.getAll();
     setServers(all);
-    if (selected?.id === server.id) setSelected(server);
   };
 
   const handleDelete = (id: string) => {
     serverStore.remove(id);
     const all = serverStore.getAll();
     setServers(all);
-    if (selected?.id === id) setSelected(all[0] ?? null);
+    if (selectedId === id) setSelectedId(all[0]?.id ?? ZAPRET_SERVER_ID);
   };
 
   const [iconMenu, setIconMenu] = useState<{ server: Server; x: number; y: number } | null>(null);
@@ -420,7 +618,6 @@ export default function Connect() {
     serverStore.update(updated);
     const all = serverStore.getAll();
     setServers(all);
-    if (selected?.id === iconMenu.server.id) setSelected(updated);
     setIconMenu(null);
   };
 
@@ -451,7 +648,9 @@ export default function Connect() {
     const unsubSettings = settingsStore.subscribe(s => {
       setProxyMode(!!s.proxyMode);
       setProxyPort(s.proxyPort || 10808);
+      if (s.zapretStrategy) setZapretStrategy(s.zapretStrategy);
       void refreshSplitState();
+      void refreshZapretInfo();
     });
     const unsubReconnect = onProxyReconnect(() => {
       const curState = tunnelStore.get();
@@ -470,7 +669,7 @@ export default function Connect() {
       unsubReconnect();
       window.removeEventListener('mwpwdtt:split-changed', onSplitChanged);
     };
-  }, [refreshSplitState]);
+  }, [refreshSplitState, refreshZapretInfo]);
 
   useEffect(() => {
     if (tunnelState !== 'idle' || !pendingReconnectRef.current) return;
@@ -525,8 +724,8 @@ export default function Connect() {
           tunnelStore.set('disconnecting');
           toastStore.show(
             restored
-              ? 'Обычный режим TUN (Split Tunneling восстановлен) — переподключение...'
-              : 'Обычный режим TUN — переподключение...',
+              ? 'Обычный режим (Split Tunneling восстановлен) — переподключение...'
+              : 'Обычный режим — переподключение...',
             3500,
           );
           try {
@@ -537,8 +736,8 @@ export default function Connect() {
         } else {
           toastStore.show(
             restored
-              ? 'Обычный режим TUN — прежние настройки Split Tunneling восстановлены'
-              : 'Обычный режим TUN',
+              ? 'Обычный режим — прежние настройки Split Tunneling восстановлены'
+              : 'Обычный режим',
             3000,
           );
         }
@@ -570,7 +769,7 @@ export default function Connect() {
 
   const isActive = tunnelState === 'connected';
   const isSpinning = tunnelState === 'connecting';
-  const splitActive = splitSupported && splitEnabled && !proxyMode;
+  const splitActive = splitSupported && splitEnabled && !proxyMode && !isZapret;
 
   return (
     <>
@@ -587,7 +786,7 @@ export default function Connect() {
             {proxyMode && <span className="mode-check-port">:{proxyPort}</span>}
           </label>
 
-          {splitSupported && (
+          {splitSupported && !isZapret && (
             <label
               className={`mode-check${splitActive ? ' mode-check--split' : ''}${proxyMode ? ' mode-check--paused' : ''}`}
               title={proxyMode ? 'Приостановлено на время работы режима прокси для mihomo' : 'Маршрутизация отдельных приложений (Split Tunneling)'}
@@ -626,10 +825,16 @@ export default function Connect() {
           {proxyMode && (
             <span className={`mode-indicator mode-indicator--proxy${isActive ? ' mode-indicator--live' : ''}`}>
               <span className="mode-dot" />
-              SOCKS5 · 127.0.0.1:{proxyPort} · {isActive ? 'VPN' : 'DIRECT'}
+              SOCKS5 · 127.0.0.1:{proxyPort} · {isActive ? (isZapret ? 'ZAPRET' : 'VPN') : 'DIRECT'}
             </span>
           )}
-          {!proxyMode && splitActive && (
+          {!proxyMode && isZapret && (
+            <span className={`mode-indicator mode-indicator--zapret${isActive ? ' mode-indicator--live' : ''}`}>
+              <span className="mode-dot" />
+              Zapret DPI · {zapretStrategy.replace(/\.bat$/i, '')}
+            </span>
+          )}
+          {!proxyMode && !isZapret && splitActive && (
             <span className={`mode-indicator mode-indicator--split${isActive ? ' mode-indicator--live' : ''}`}>
               <span className="mode-dot" />
               Split Tunneling
@@ -638,13 +843,19 @@ export default function Connect() {
         </div>
 
         <ServerSelector
-          servers={servers}
+          servers={allServers}
           selected={selected}
           listOpen={listOpen}
           onToggleList={() => setListOpen(o => !o)}
-          onSelect={(s) => { setSelected({ ...s }); setListOpen(false); }}
+          onSelect={s => void handleSelectServer(s)}
           onIconClick={handleIconClick}
           onEdit={(s) => setEditServer(s)}
+          isZapret={isZapret}
+          zapretStrategies={zapretStrategies}
+          zapretStrategy={zapretStrategy}
+          zapretFound={zapretFound}
+          onChangeZapretStrategy={st => void handleChangeZapretStrategy(st)}
+          onOpenZapretSettings={() => navigate('/mw-settings')}
         />
 
         {addServerOpen && <AddServer onClose={() => setAddServerOpen(false)} onAdd={handleAdd} />}
@@ -665,7 +876,6 @@ export default function Connect() {
           />
         )}
       </main>
-
     </>
   );
 }

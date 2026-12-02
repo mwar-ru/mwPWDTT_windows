@@ -16,6 +16,7 @@ import { EventsOn } from '../wailsjs/runtime/runtime';
 import { CheckUpdate, Connect as WailsConnect, Disconnect as WailsDisconnect } from '../wailsjs/go/backend/App';
 import { shouldNotifyUpdate } from './lib/utils/updateSkip';
 import { settingsStore, serverStore } from './lib/store';
+import { ZAPRET_SERVER_ID } from './lib/types';
 import { splitTunnelApi } from './lib/splitTunnelApi';
 import { syncProxyModeOnStartup, enterProxyMode, leaveProxyMode } from './lib/utils/proxyModeGuard';
 
@@ -107,7 +108,32 @@ async function connectSelectedServer(): Promise<void> {
   if (tunnelStore.get() !== 'idle') return;
   const all = serverStore.getAll();
   const lastId = serverStore.getLastSelectedId();
-  const cur = all.find(s => s.id === lastId) ?? all[0] ?? null;
+  const s = settingsStore.get();
+
+  const isZapretSelected =
+    lastId === ZAPRET_SERVER_ID || (!lastId && all.length === 0) || (lastId != null && !all.some(srv => srv.id === lastId));
+
+  if (isZapretSelected) {
+    tunnelStore.set('connecting');
+    logStore.clear();
+    try {
+      await WailsConnect({
+        mode: 'zapret',
+        zapretDir: s.zapretDir || '',
+        zapretStrategy: s.zapretStrategy || '',
+        proxyMode: !!s.proxyMode,
+        proxyPort: s.proxyPort || 10808,
+      } as never);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      logStore.push('ERROR', msg);
+      toastStore.show(msg, 5000);
+      tunnelStore.set('idle');
+    }
+    return;
+  }
+
+  const cur = all.find(srv => srv.id === lastId) ?? all[0] ?? null;
   if (!cur) {
     toastStore.show('Нет добавленных серверов', 3000);
     return;
@@ -120,9 +146,9 @@ async function connectSelectedServer(): Promise<void> {
   tunnelStore.set('connecting');
   logStore.clear();
   try {
-    const s = settingsStore.get();
     const workers = cur.power || Math.max(9, hashes.length * 9);
     await WailsConnect({
+      mode: 'wdtt',
       peerAddr: cur.host,
       password: cur.password,
       hashes,

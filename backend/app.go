@@ -6,7 +6,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.13"
+const Version = "1.6.0-st.14"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -129,6 +129,35 @@ func (a *App) SetObfsAccepted(v bool) error {
 	settings := a.store.LoadSettings()
 	settings.ObfsAccepted = v
 	return a.store.SaveSettings(settings)
+}
+
+// ═══════════════════════════════════════════════════
+// ZAPRET (EXTERNAL)
+// ═══════════════════════════════════════════════════
+
+func (a *App) GetZapretInfo() ZapretInfo {
+	s := a.store.LoadSettings()
+	return DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+}
+
+func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {
+	s := a.store.LoadSettings()
+	s.ZapretDir = customDir
+	s.ZapretStrategy = strategy
+	err := a.store.SaveSettings(s)
+	return DiscoverZapret(s.ZapretDir, s.ZapretStrategy), err
+}
+
+func (a *App) PickZapretDirDialog() (string, error) {
+	if a.ctx == nil {
+		return "", nil
+	}
+	s := a.store.LoadSettings()
+	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	return wails.OpenDirectoryDialog(a.ctx, wails.OpenDialogOptions{
+		Title:            "Выберите папку zapret-discord-youtube (где лежат general*.bat и папка bin)",
+		DefaultDirectory: info.ResolvedDir,
+	})
 }
 
 func (a *App) CheckUpdate() *UpdateInfo {

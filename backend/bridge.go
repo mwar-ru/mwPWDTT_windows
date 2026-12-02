@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 
 	core "wg-turn-client"
@@ -25,7 +26,7 @@ func NewBridge(ctx context.Context, store *Store, onEvent func(string, ...any)) 
 	return &Bridge{ctx: ctx, store: store, onEvent: onEvent}
 }
 
-// Connect подключается к серверу.
+// Connect подключается к серверу (WDTT или внешний Zapret).
 func (b *Bridge) Connect(params ConnectParams) error {
 	b.mu.Lock()
 	if b.running {
@@ -38,6 +39,10 @@ func (b *Bridge) Connect(params ConnectParams) error {
 	b.session++
 	sessID := b.session
 	b.mu.Unlock()
+
+	if params.Mode == "zapret" {
+		return b.connectZapret(params, sessID)
+	}
 
 	// resetRunning сбрасывает флаг при любой ошибке до запуска forwardEvents
 	resetRunning := func() {
@@ -77,7 +82,7 @@ func (b *Bridge) Connect(params ConnectParams) error {
 	wg.SetProxyMode(params.ProxyMode, params.ProxyPort)
 
 	c := core.New(cfg)
-	
+
 	b.mu.Lock()
 	b.core = c
 	b.logFile = b.store.OpenLogFile()
@@ -102,10 +107,79 @@ func (b *Bridge) Connect(params ConnectParams) error {
 	return nil
 }
 
+func (b *Bridge) connectZapret(params ConnectParams, sessID uint64) error {
+	settings := b.store.LoadSettings()
+	zDir := strings.TrimSpace(params.ZapretDir)
+	if zDir == "" {
+		zDir = strings.TrimSpace(settings.ZapretDir)
+	}
+	zStrat := strings.TrimSpace(params.ZapretStrategy)
+	if zStrat == "" {
+		zStrat = strings.TrimSpace(settings.ZapretStrategy)
+	}
+
+	b.onEvent("state_changed", "connecting")
+
+	if params.ProxyMode {
+		port := normalizeProxyPort(params.ProxyPort)
+		if err := wg.SyncProxyStandby(true, port); err != nil {
+			b.onEvent("log", "WARN", fmt.Sprintf("[Zapret] Не удалось поднять SOCKS5 127.0.0.1:%d: %v", port, err))
+		} else {
+			b.onEvent("log", "INFO", fmt.Sprintf("[Zapret] SOCKS5 127.0.0.1:%d активен для mihomo (трафик обрабатывается Zapret)", port))
+		}
+	} else {
+		wg.SetProxyMode(false, params.ProxyPort)
+	}
+
+	err := zapret.Start(zDir, zStrat, func(level, msg string) {
+		b.onEvent("log", level, msg)
+	}, func(waitErr error) {
+		b.mu.Lock()
+		current := b.session == sessID && b.running
+		if current {
+			b.running = false
+		}
+		b.mu.Unlock()
+		if current {
+			if waitErr != nil {
+				b.onEvent("log", "WARN", fmt.Sprintf("[Zapret] Процесс winws.exe завершился: %v", waitErr))
+			} else {
+				b.onEvent("log", "INFO", "[Zapret] Процесс winws.exe остановлен")
+			}
+			b.onEvent("state_changed", "disconnected")
+		}
+	})
+	if err != nil {
+		b.mu.Lock()
+		if b.session == sessID {
+			b.running = false
+		}
+		b.mu.Unlock()
+		b.onEvent("state_changed", "disconnected")
+		return err
+	}
+
+	b.onEvent("state_changed", "connected")
+	return nil
+}
+
 func (b *Bridge) Disconnect() {
 	b.mu.Lock()
 	c := b.core
+	wasRunning := b.running
+	b.session++
+	b.running = false
+	b.core = nil
+	if b.logFile != nil {
+		b.logFile.Close()
+		b.logFile = nil
+	}
 	b.mu.Unlock()
+
+	if zapret.Stop() {
+		log.Printf("[BRIDGE] Процесс Zapret (winws.exe) остановлен")
+		b.onEvent("log", "INFO", "[Zapret] Остановлен")
+	}
 
 	// Tear down WireGuard interface immediately — don't wait for core shutdown
 	wg.Teardown()
@@ -113,6 +187,9 @@ func (b *Bridge) Disconnect() {
 
 	if c != nil {
 		c.Stop()
+	}
+	if wasRunning {
+		b.onEvent("state_changed", "disconnected")
 	}
 }
 
@@ -131,17 +208,13 @@ func (b *Bridge) SendCaptchaResult(token string) {
 	}
 }
 
-// forwardEvents читает канал событий ядра и пробрасывает в Wails.
-// sessID — поколение сессии, на которую запущен этот горутин: если к моменту
-// его завершения уже начата новая сессия (быстрый Disconnect → Connect),
-// устаревший горутин не имеет права трогать состояние Bridge.
 func (b *Bridge) forwardEvents(events <-chan core.Event, sessID uint64) {
 	for ev := range events {
 		b.mu.Lock()
 		stale := b.session != sessID
 		b.mu.Unlock()
 		if stale {
-			continue // только осушаем канал, без побочных эффектов
+			continue
 		}
 
 		switch ev.Type {
@@ -149,13 +222,11 @@ func (b *Bridge) forwardEvents(events <-chan core.Event, sessID uint64) {
 			b.onEvent("state_changed", ev.Status)
 
 		case core.EventLog:
-			// Пишем ВСЁ в файл (включая отфильтрованное для UI)
 			b.mu.Lock()
 			if b.logFile != nil {
 				b.logFile.Write(ev.Level, ev.Message)
 			}
 			b.mu.Unlock()
-			// В UI — только отфильтрованное
 			if ev.Level != "SKIP" {
 				b.onEvent("log", ev.Level, ev.Message)
 			}

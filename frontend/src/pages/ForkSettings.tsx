@@ -11,10 +11,12 @@ import {
   IconSun,
   IconMoon,
   IconDeviceDesktop,
+  IconBolt,
+  IconFolder,
 } from '@tabler/icons-react';
 import appIcon from '../assets/app-icon.png';
 import { settingsStore } from '../lib/store';
-import type { AppSettings } from '../lib/types';
+import type { AppSettings, ZapretInfo } from '../lib/types';
 import { CheckUpdate, GetVersion } from '../../wailsjs/go/backend/App';
 import { toastStore } from '../lib/stores/toastStore';
 import { tunnelStore } from '../lib/stores/tunnelStore';
@@ -34,6 +36,9 @@ type WailsAppExt = {
   GetStartMinimized?: () => Promise<boolean>;
   SetStartMinimized?: (v: boolean) => Promise<void>;
   OpenUpdateLog?: () => Promise<void>;
+  GetZapretInfo?: () => Promise<ZapretInfo>;
+  SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
+  PickZapretDirDialog?: () => Promise<string>;
 };
 
 function getAppExt(): WailsAppExt | undefined {
@@ -47,6 +52,7 @@ export default function ForkSettings() {
   const [updatePause, setUpdatePause] = useState(() => getUpdatePauseState());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [copiedMihomo, setCopiedMihomo] = useState(false);
+  const [zapretInfo, setZapretInfo] = useState<ZapretInfo | null>(null);
 
   const proxyEnabled = !!settings.proxyMode;
   const proxyPort = settings.proxyPort || 10808;
@@ -60,6 +66,17 @@ export default function ForkSettings() {
     });
   }, []);
 
+  const refreshZapret = useCallback(async () => {
+    try {
+      const fn = getAppExt()?.GetZapretInfo;
+      if (!fn) return;
+      const info = await fn();
+      setZapretInfo(info);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     const unsubSettings = settingsStore.subscribe(s => setSettings(s));
     const unsubTheme = themeStore.subscribe(t => setTheme(t));
@@ -67,6 +84,8 @@ export default function ForkSettings() {
     window.addEventListener('mwpwdtt:update-pause-changed', onPauseChanged);
 
     GetVersion().then(setVersion).catch(() => {});
+    void refreshZapret();
+
     const ext = getAppExt();
     if (ext?.GetStartMinimized) {
       ext.GetStartMinimized().then(v => {
@@ -80,7 +99,59 @@ export default function ForkSettings() {
       unsubTheme();
       window.removeEventListener('mwpwdtt:update-pause-changed', onPauseChanged);
     };
-  }, [update]);
+  }, [update, refreshZapret]);
+
+  const handlePickZapretDir = async () => {
+    try {
+      const ext = getAppExt();
+      if (!ext?.PickZapretDirDialog || !ext?.SetZapretConfig) {
+        toastStore.show('Доступно только в Windows-сборке', 3000);
+        return;
+      }
+      const picked = await ext.PickZapretDirDialog();
+      if (!picked) return;
+      const info = await ext.SetZapretConfig(picked, settings.zapretStrategy || '');
+      setZapretInfo(info);
+      update('zapretDir', picked);
+      if (info.selected) update('zapretStrategy', info.selected);
+      toastStore.show(
+        info.found
+          ? `Папка Zapret подключена (найдено стратегий: ${info.strategies.length})`
+          : 'Папка выбрана, но bin\\winws.exe или .bat стратегии не найдены',
+        3500,
+      );
+    } catch (e) {
+      toastStore.show(`Ошибка выбора папки Zapret: ${String(e)}`, 4000);
+    }
+  };
+
+  const handleResetZapretDir = async () => {
+    try {
+      update('zapretDir', '');
+      const ext = getAppExt();
+      if (ext?.SetZapretConfig) {
+        const info = await ext.SetZapretConfig('', settings.zapretStrategy || '');
+        setZapretInfo(info);
+      }
+      toastStore.show('Используется папка Zapret по умолчанию (рядом с программой)', 3000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSelectZapretStrategy = async (strat: string) => {
+    update('zapretStrategy', strat);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetZapretConfig) {
+        const info = await ext.SetZapretConfig(settings.zapretDir || '', strat);
+        setZapretInfo(info);
+      }
+      toastStore.show(`Стратегия Zapret: ${strat.replace(/\.bat$/i, '')}`, 2500);
+    } catch {
+      // ignore
+    }
+  };
 
   const handleToggleStartMinimized = async () => {
     const next = !settings.startMinimized;
@@ -126,15 +197,15 @@ export default function ForkSettings() {
           requestProxyReconnect();
           toastStore.show(
             restored
-              ? 'Обычный режим TUN (Split Tunneling восстановлен) — переподключение...'
-              : 'Обычный режим TUN — переподключение...',
+              ? 'Обычный режим (Split Tunneling восстановлен) — переподключение...'
+              : 'Обычный режим — переподключение...',
             3500,
           );
         } else {
           toastStore.show(
             restored
-              ? 'Обычный режим TUN — прежние настройки Split Tunneling восстановлены'
-              : 'Обычный режим TUN',
+              ? 'Обычный режим — прежние настройки Split Tunneling восстановлены'
+              : 'Обычный режим',
             3500,
           );
         }
@@ -200,6 +271,14 @@ export default function ForkSettings() {
     }
   };
 
+  const strategiesList =
+    zapretInfo?.strategies && zapretInfo.strategies.length > 0
+      ? zapretInfo.strategies
+      : ['general (ALT).bat', 'general (ALT2).bat', 'general (ALT3).bat', 'general.bat'];
+
+  const currentStrategy =
+    settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
+
   return (
     <div className="fs-page">
       <div className="fs-header">
@@ -212,10 +291,79 @@ export default function ForkSettings() {
           </div>
           <div>
             <h2 className="fs-title">Настройки mwPWDTT</h2>
-            <span className="fs-subtitle">Дополнительные функции Windows-форка: оформление, трей, автоподключение, mihomo и обновления</span>
+            <span className="fs-subtitle">Оформление, внешний Zapret, трей, автоподключение, mihomo и обновления</span>
           </div>
         </div>
         <span className="fs-ver-pill">v{version}</span>
+      </div>
+
+      {/* Внешний Zapret (Discord / YouTube) */}
+      <div className="fs-card">
+        <div className="fs-card-head">
+          <IconBolt size={16} />
+          <span>Внешний Zapret (flowseal/zapret-discord-youtube)</span>
+        </div>
+
+        <div className="fs-row">
+          <div className="fs-row-text">
+            <span className="fs-row-label">
+              Папка Zapret
+              <span className="fs-badge">
+                {zapretInfo?.found
+                  ? `найден winws.exe · стратегий: ${zapretInfo.strategies.length}`
+                  : 'ожидание папки'}
+              </span>
+            </span>
+            <span className="fs-row-desc">
+              По умолчанию ищется в папке с самой программой (или в подпапке zapret). Вы можете положить программу прямо в папку zapret либо указать кастомный путь ниже — winws.exe запускается скрыто без окон консоли.
+            </span>
+          </div>
+        </div>
+
+        <div className="fs-proxy-box">
+          <div className="fs-proxy-addr" style={{ flex: 1, minWidth: 200 }}>
+            <IconFolder size={15} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {settings.zapretDir || zapretInfo?.resolvedDir || 'По умолчанию (папка программы)'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="fs-btn" onClick={() => void handlePickZapretDir()}>
+              <IconFolder size={14} />
+              Выбрать папку...
+            </button>
+            {settings.zapretDir && (
+              <button type="button" className="fs-btn" onClick={() => void handleResetZapretDir()}>
+                Авто (рядом с .exe)
+              </button>
+            )}
+            <button type="button" className="fs-btn" onClick={() => void refreshZapret()}>
+              <IconRefresh size={14} />
+              Обновить
+            </button>
+          </div>
+        </div>
+
+        <div className="fs-row">
+          <div className="fs-row-text">
+            <span className="fs-row-label">Стратегия (.bat)</span>
+            <span className="fs-row-desc">
+              Выбранный батник разбирается автоматически, а при включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
+            </span>
+          </div>
+          <select
+            className="fs-port-input"
+            style={{ width: 220, fontFamily: 'inherit' }}
+            value={currentStrategy}
+            onChange={e => void handleSelectZapretStrategy(e.target.value)}
+          >
+            {strategiesList.map(st => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {/* Оформление */}
@@ -274,7 +422,7 @@ export default function ForkSettings() {
           <div className="fs-row-text">
             <span className="fs-row-label">Автоподключение при запуске</span>
             <span className="fs-row-desc">
-              Сразу подключаться к последнему выбранному серверу с текущим режимом (mihomo SOCKS5 или TUN).
+              Сразу подключаться к последнему выбранному серверу (включая Zapret или WDTT) с текущим режимом.
             </span>
           </div>
           <button
@@ -322,7 +470,7 @@ export default function ForkSettings() {
               <span className="fs-badge">TCP + UDP</span>
             </span>
             <span className="fs-row-desc">
-              Чистый userspace-туннель без Wintun и системных маршрутов. Split Tunneling и WFP Kill Switch скрыто приостанавливаются и восстанавливаются при выключении. Когда VPN отключён, прокси работает в режиме DIRECT.
+              Чистый userspace-туннель без Wintun и системных маршрутов. Совместим и с серверами WDTT, и с режимом Zapret.
             </span>
           </div>
           <button
