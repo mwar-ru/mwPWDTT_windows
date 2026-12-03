@@ -12,14 +12,16 @@ import (
 
 // Bridge — мост между App.go и ядром.
 type Bridge struct {
-	ctx     context.Context
-	store   *Store
-	onEvent func(name string, args ...any)
-	mu      sync.Mutex
-	core    *core.Core
-	running bool
-	logFile *LogFile // полный лог сессии
-	session uint64   // номер сессии; stale forwardEvents не должен трогать новую
+	ctx          context.Context
+	store        *Store
+	onEvent      func(name string, args ...any)
+	mu           sync.Mutex
+	core         *core.Core
+	running      bool
+	zapretActive bool
+	lastParams   ConnectParams
+	logFile      *LogFile // полный лог сессии
+	session      uint64   // номер сессии; stale forwardEvents не должен трогать новую
 }
 
 func NewBridge(ctx context.Context, store *Store, onEvent func(string, ...any)) *Bridge {
@@ -34,20 +36,27 @@ func (b *Bridge) Connect(params ConnectParams) error {
 		log.Printf("[BRIDGE] Connect rejected: already running")
 		return fmt.Errorf("already running")
 	}
+	isZapret := params.Mode == "zapret"
 	// Сразу помечаем как running чтобы заблокировать параллельные вызовы
 	b.running = true
+	b.zapretActive = isZapret
+	b.lastParams = params
 	b.session++
 	sessID := b.session
 	b.mu.Unlock()
 
-	if params.Mode == "zapret" {
+	if isZapret {
 		return b.connectZapret(params, sessID)
 	}
+
+	// Гарантированно останавливаем winws.exe при переключении на обычный WDTT сервер
+	zapret.Stop()
 
 	// resetRunning сбрасывает флаг при любой ошибке до запуска forwardEvents
 	resetRunning := func() {
 		b.mu.Lock()
 		b.running = false
+		b.zapretActive = false
 		b.mu.Unlock()
 	}
 
@@ -99,6 +108,7 @@ func (b *Bridge) Connect(params ConnectParams) error {
 			b.logFile = nil
 		}
 		b.running = false
+		b.zapretActive = false
 		b.mu.Unlock()
 		return fmt.Errorf("core start: %w", err)
 	}
@@ -138,6 +148,7 @@ func (b *Bridge) connectZapret(params ConnectParams, sessID uint64) error {
 		current := b.session == sessID && b.running
 		if current {
 			b.running = false
+			b.zapretActive = false
 		}
 		b.mu.Unlock()
 		if current {
@@ -153,6 +164,7 @@ func (b *Bridge) connectZapret(params ConnectParams, sessID uint64) error {
 		b.mu.Lock()
 		if b.session == sessID {
 			b.running = false
+			b.zapretActive = false
 		}
 		b.mu.Unlock()
 		b.onEvent("state_changed", "disconnected")
@@ -169,6 +181,7 @@ func (b *Bridge) Disconnect() {
 	wasRunning := b.running
 	b.session++
 	b.running = false
+	b.zapretActive = false
 	b.core = nil
 	if b.logFile != nil {
 		b.logFile.Close()
@@ -197,6 +210,18 @@ func (b *Bridge) IsRunning() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.running
+}
+
+func (b *Bridge) IsZapretActive() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.running && b.zapretActive
+}
+
+func (b *Bridge) LastParams() ConnectParams {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastParams
 }
 
 func (b *Bridge) SendCaptchaResult(token string) {
@@ -274,6 +299,7 @@ func (b *Bridge) forwardEvents(events <-chan core.Event, sessID uint64) {
 	curSession := b.session
 	if current {
 		b.running = false
+		b.zapretActive = false
 		b.core = nil
 		if b.logFile != nil {
 			b.logFile.Close()

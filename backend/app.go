@@ -6,7 +6,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.14"
+const Version = "1.6.0-st.15"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -138,6 +138,40 @@ func (a *App) SetObfsAccepted(v bool) error {
 func (a *App) GetZapretInfo() ZapretInfo {
 	s := a.store.LoadSettings()
 	return DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+}
+
+func (a *App) CheckZapretUpdate() ZapretInfo {
+	s := a.store.LoadSettings()
+	return CheckZapretUpdate(s.ZapretDir, s.ZapretStrategy)
+}
+
+func (a *App) UpdateZapret() (ZapretInfo, error) {
+	s := a.store.LoadSettings()
+	wasZapret := a.bridge != nil && a.bridge.IsZapretActive()
+	var lastParams ConnectParams
+	if a.bridge != nil {
+		lastParams = a.bridge.LastParams()
+	}
+	if wasZapret {
+		a.bridge.Disconnect()
+	}
+
+	info, err := UpdateZapretDir(s.ZapretDir, s.ZapretStrategy, "", func(level, msg string) {
+		a.onBridgeEvent("log", level, msg)
+	})
+	if err != nil {
+		return info, err
+	}
+
+	if wasZapret && a.bridge != nil {
+		lastParams.Mode = "zapret"
+		lastParams.ZapretDir = s.ZapretDir
+		if s.ZapretStrategy != "" {
+			lastParams.ZapretStrategy = s.ZapretStrategy
+		}
+		_ = a.bridge.Connect(lastParams)
+	}
+	return info, nil
 }
 
 func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {

@@ -19,14 +19,19 @@ type ConnectParams struct {
 	ZapretStrategy string   `json:"zapretStrategy,omitempty"` // имя .bat стратегии, напр. "general (ALT).bat"
 }
 
-// ZapretInfo — состояние внешней папки zapret-discord-youtube и список доступных .bat стратегий.
+// ZapretInfo — состояние внешней папки zapret-discord-youtube, версий и список доступных .bat стратегий.
 type ZapretInfo struct {
-	ResolvedDir string   `json:"resolvedDir"`
-	CustomDir   string   `json:"customDir"`
-	Found       bool     `json:"found"`
-	WinwsPath   string   `json:"winwsPath"`
-	Strategies  []string `json:"strategies"`
-	Selected    string   `json:"selected"`
+	ResolvedDir        string   `json:"resolvedDir"`
+	CustomDir          string   `json:"customDir"`
+	Found              bool     `json:"found"`
+	WinwsPath          string   `json:"winwsPath"`
+	Strategies         []string `json:"strategies"`
+	Selected           string   `json:"selected"`
+	InstalledVersion   string   `json:"installedVersion"`
+	RecommendedVersion string   `json:"recommendedVersion"`
+	LatestVersion      string   `json:"latestVersion,omitempty"`
+	UpdateAvailable    bool     `json:"updateAvailable"`
+	UpdateError        string   `json:"updateError,omitempty"`
 }
 
 // ProfileData — данные сервера, хранятся в ~/.config/pwdtt/servers/<name>.json.

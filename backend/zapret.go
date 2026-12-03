@@ -131,12 +131,13 @@ func inspectZapretSingleDir(dir string) (winwsPath string, strategies []string, 
 	return winwsPath, strategies, winwsPath != "" || len(strategies) > 0
 }
 
-// DiscoverZapret locates the zapret directory, winws.exe, and available strategy .bat files.
+// DiscoverZapret locates the zapret directory, winws.exe, installed version, and available strategy .bat files.
 func DiscoverZapret(customDir, preferredStrategy string) ZapretInfo {
 	customDir = strings.TrimSpace(customDir)
 	info := ZapretInfo{
-		CustomDir:  customDir,
-		Strategies: []string{},
+		CustomDir:          customDir,
+		Strategies:         []string{},
+		RecommendedVersion: RecommendedZapretVersion,
 	}
 
 	var dirs []string
@@ -165,6 +166,9 @@ func DiscoverZapret(customDir, preferredStrategy string) ZapretInfo {
 		}
 	}
 
+	if info.ResolvedDir != "" {
+		info.InstalledVersion = readInstalledZapretVersion(info.ResolvedDir)
+	}
 	info.Selected = pickZapretStrategy(info.Strategies, preferredStrategy)
 	return info
 }
@@ -194,9 +198,130 @@ func pickZapretStrategy(strategies []string, preferred string) string {
 	return strategies[0]
 }
 
-// ParseZapretBat extracts the winws.exe executable path and CLI arguments from a flowseal
-// zapret-discord-youtube strategy .bat file so winws.exe can be launched directly with
-// CREATE_NO_WINDOW (completely hidden, no console window, and clean process termination).
+// resolveZapretGameFilters replicates :game_switch_status from flowseal/zapret-discord-youtube service.bat (v1.10.4+).
+func resolveZapretGameFilters(dir string) (gameFilter, gameFilterTCP, gameFilterUDP string) {
+	gameFilter = "12"
+	gameFilterTCP = "12"
+	gameFilterUDP = "12"
+
+	var flagPath string
+	for _, rel := range []string{
+		filepath.Join("utils", "game_filter.enabled"),
+		filepath.Join("bin", "game_filter.enabled"),
+	} {
+		cand := filepath.Join(dir, rel)
+		if fileExists(cand) {
+			flagPath = cand
+			break
+		}
+	}
+	if flagPath == "" {
+		return
+	}
+
+	raw, err := os.ReadFile(flagPath)
+	if err != nil {
+		return
+	}
+
+	mode := ""
+	tcpRange := "1024-65535"
+	udpRange := "1024-65535"
+	hasKV := false
+
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(line, "=")
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		if hasEq {
+			hasKV = true
+			switch k {
+			case "mode":
+				mode = strings.ToLower(v)
+			case "tcp":
+				if v != "" {
+					tcpRange = v
+				} else {
+					mode = "tcp"
+				}
+			case "udp":
+				if v != "" {
+					udpRange = v
+				} else {
+					mode = "udp"
+				}
+			case "all":
+				mode = "all"
+			}
+		} else {
+			switch k {
+			case "all", "enabled", "1", "true":
+				mode = "all"
+			case "tcp":
+				mode = "tcp"
+			case "udp":
+				mode = "udp"
+			case "disabled":
+				mode = "disabled"
+			}
+		}
+	}
+
+	if !hasKV && mode == "" {
+		mode = "all"
+	}
+
+	switch mode {
+	case "all":
+		gameFilter = tcpRange
+		gameFilterTCP = tcpRange
+		gameFilterUDP = udpRange
+	case "tcp":
+		gameFilter = tcpRange
+		gameFilterTCP = tcpRange
+		gameFilterUDP = "12"
+	case "udp":
+		gameFilter = udpRange
+		gameFilterTCP = "12"
+		gameFilterUDP = udpRange
+	default:
+		gameFilter = "12"
+		gameFilterTCP = "12"
+		gameFilterUDP = "12"
+	}
+	return
+}
+
+// ensureZapretUserLists replicates :load_user_lists from flowseal/zapret-discord-youtube service.bat.
+func ensureZapretUserLists(dir string) {
+	listsDir := filepath.Join(dir, "lists")
+	if st, err := os.Stat(listsDir); err != nil || !st.IsDir() {
+		return
+	}
+
+	defaults := []struct {
+		name    string
+		content string
+	}{
+		{"ipset-exclude-user.txt", "203.0.113.113/32\r\n"},
+		{"list-general-user.txt", "# Never leave this file empty\r\ndomain.example.abc\r\n"},
+		{"list-exclude-user.txt", "domain.example.abc\r\n"},
+	}
+
+	for _, d := range defaults {
+		p := filepath.Join(listsDir, d.name)
+		if !fileExists(p) {
+			_ = os.WriteFile(p, []byte(d.content), 0o644)
+		}
+	}
+}
+
+// ParseZapretBat extracts the winws.exe executable path and CLI arguments from a flowseal strategy .bat file.
 func ParseZapretBat(dir, batFile string) (exePath string, args []string, err error) {
 	batPath := batFile
 	if !filepath.IsAbs(batPath) {
@@ -207,21 +332,16 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 		return "", nil, fmt.Errorf("чтение стратегии %s: %w", filepath.Base(batPath), err)
 	}
 
+	ensureZapretUserLists(dir)
+
 	baseDir := filepath.Clean(dir) + string(filepath.Separator)
 	binDir := filepath.Join(dir, "bin") + string(filepath.Separator)
 	listsDir := filepath.Join(dir, "lists") + string(filepath.Separator)
-
-	gameFilter := "12"
-	if gfPath := filepath.Join(dir, "utils", "game_filter.enabled"); fileExists(gfPath) {
-		gameFilter = "1024-65535"
-	} else if gfPath2 := filepath.Join(dir, "bin", "game_filter.enabled"); fileExists(gfPath2) {
-		gameFilter = "1024-65535"
-	}
+	gameFilter, gameFilterTCP, gameFilterUDP := resolveZapretGameFilters(dir)
 
 	text := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
 	rawLines := strings.Split(text, "\n")
 
-	// Join caret (^) line continuations
 	var logicalLines []string
 	var cur strings.Builder
 	for _, line := range rawLines {
@@ -249,6 +369,12 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 		"%bin%", binDir,
 		"%LISTS%", listsDir,
 		"%lists%", listsDir,
+		"%GameFilterTCP%", gameFilterTCP,
+		"%GAMEFILTERTCP%", gameFilterTCP,
+		"%gamefiltertcp%", gameFilterTCP,
+		"%GameFilterUDP%", gameFilterUDP,
+		"%GAMEFILTERUDP%", gameFilterUDP,
+		"%gamefilterudp%", gameFilterUDP,
 		"%GameFilter%", gameFilter,
 		"%GAMEFILTER%", gameFilter,
 		"%gamefilter%", gameFilter,
@@ -357,7 +483,12 @@ func (z *zapretRunner) Start(customDir, strategy string, logf func(level, msg st
 	}
 
 	cmd := exec.Command(exePath, args...)
-	cmd.Dir = info.ResolvedDir
+	binWorkDir := filepath.Dir(exePath)
+	if st, err := os.Stat(binWorkDir); err == nil && st.IsDir() {
+		cmd.Dir = binWorkDir
+	} else {
+		cmd.Dir = info.ResolvedDir
+	}
 	configureHiddenCmd(cmd)
 
 	var outBuf bytes.Buffer
@@ -380,7 +511,7 @@ func (z *zapretRunner) Start(customDir, strategy string, logf func(level, msg st
 		logf("INFO", fmt.Sprintf("[Zapret] Стратегия «%s» запущена скрыто (PID %d)", strings.TrimSuffix(chosen, ".bat"), cmd.Process.Pid))
 	}
 
-	go func(c *exec.Cmd, ch chan struct{}, strat string) {
+	go func(c *exec.Cmd, ch chan struct{}, buf *bytes.Buffer) {
 		waitErr := c.Wait()
 		close(ch)
 
@@ -393,9 +524,19 @@ func (z *zapretRunner) Start(customDir, strategy string, logf func(level, msg st
 		z.mu.Unlock()
 
 		if stillCurrent && onExit != nil {
+			if waitErr != nil && buf != nil {
+				outText := strings.TrimSpace(buf.String())
+				if outText != "" {
+					lines := strings.Split(strings.ReplaceAll(outText, "\r\n", "\n"), "\n")
+					if len(lines) > 3 {
+						lines = lines[len(lines)-3:]
+					}
+					waitErr = fmt.Errorf("%w (%s)", waitErr, strings.Join(lines, " | "))
+				}
+			}
 			onExit(waitErr)
 		}
-	}(cmd, done, chosen)
+	}(cmd, done, &outBuf)
 
 	return nil
 }

@@ -37,6 +37,8 @@ type WailsAppExt = {
   SetStartMinimized?: (v: boolean) => Promise<void>;
   OpenUpdateLog?: () => Promise<void>;
   GetZapretInfo?: () => Promise<ZapretInfo>;
+  CheckZapretUpdate?: () => Promise<ZapretInfo>;
+  UpdateZapret?: () => Promise<ZapretInfo>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
   PickZapretDirDialog?: () => Promise<string>;
 };
@@ -53,6 +55,8 @@ export default function ForkSettings() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [copiedMihomo, setCopiedMihomo] = useState(false);
   const [zapretInfo, setZapretInfo] = useState<ZapretInfo | null>(null);
+  const [checkingZapretVer, setCheckingZapretVer] = useState(false);
+  const [updatingZapret, setUpdatingZapret] = useState(false);
 
   const proxyEnabled = !!settings.proxyMode;
   const proxyPort = settings.proxyPort || 10808;
@@ -66,12 +70,26 @@ export default function ForkSettings() {
     });
   }, []);
 
-  const refreshZapret = useCallback(async () => {
+  const refreshZapret = useCallback(async (checkRemote = true) => {
     try {
-      const fn = getAppExt()?.GetZapretInfo;
-      if (!fn) return;
-      const info = await fn();
-      setZapretInfo(info);
+      const ext = getAppExt();
+      if (ext?.GetZapretInfo) {
+        const localInfo = await ext.GetZapretInfo();
+        setZapretInfo(prev => ({
+          ...localInfo,
+          latestVersion: prev?.latestVersion || localInfo.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
+        }));
+      }
+      if (checkRemote && ext?.CheckZapretUpdate) {
+        setCheckingZapretVer(true);
+        try {
+          const remoteInfo = await ext.CheckZapretUpdate();
+          setZapretInfo(remoteInfo);
+        } finally {
+          setCheckingZapretVer(false);
+        }
+      }
     } catch {
       // ignore
     }
@@ -84,7 +102,7 @@ export default function ForkSettings() {
     window.addEventListener('mwpwdtt:update-pause-changed', onPauseChanged);
 
     GetVersion().then(setVersion).catch(() => {});
-    void refreshZapret();
+    void refreshZapret(true);
 
     const ext = getAppExt();
     if (ext?.GetStartMinimized) {
@@ -114,6 +132,7 @@ export default function ForkSettings() {
       setZapretInfo(info);
       update('zapretDir', picked);
       if (info.selected) update('zapretStrategy', info.selected);
+      void refreshZapret(true);
       toastStore.show(
         info.found
           ? `Папка Zapret подключена (найдено стратегий: ${info.strategies.length})`
@@ -133,6 +152,7 @@ export default function ForkSettings() {
         const info = await ext.SetZapretConfig('', settings.zapretStrategy || '');
         setZapretInfo(info);
       }
+      void refreshZapret(true);
       toastStore.show('Используется папка Zapret по умолчанию (рядом с программой)', 3000);
     } catch {
       // ignore
@@ -145,11 +165,70 @@ export default function ForkSettings() {
       const ext = getAppExt();
       if (ext?.SetZapretConfig) {
         const info = await ext.SetZapretConfig(settings.zapretDir || '', strat);
-        setZapretInfo(info);
+        setZapretInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
       }
       toastStore.show(`Стратегия Zapret: ${strat.replace(/\.bat$/i, '')}`, 2500);
     } catch {
       // ignore
+    }
+  };
+
+  const handleCheckZapretVersion = async () => {
+    if (checkingZapretVer || updatingZapret) return;
+    const ext = getAppExt();
+    if (!ext?.CheckZapretUpdate) {
+      toastStore.show('Доступно только в Windows-сборке', 3000);
+      return;
+    }
+    setCheckingZapretVer(true);
+    try {
+      const info = await ext.CheckZapretUpdate();
+      setZapretInfo(info);
+      if (info.updateError) {
+        toastStore.show(`Ошибка проверки версии Zapret: ${info.updateError}`, 3500);
+      } else if (info.updateAvailable && info.latestVersion) {
+        toastStore.show(`Доступна новая версия Zapret: ${info.latestVersion}`, 3000);
+      } else {
+        toastStore.show(
+          `Установлена актуальная версия Zapret (${info.installedVersion || info.latestVersion})`,
+          3000,
+        );
+      }
+    } catch (e) {
+      toastStore.show(`Ошибка проверки Zapret: ${String(e)}`, 3500);
+    } finally {
+      setCheckingZapretVer(false);
+    }
+  };
+
+  const handleUpdateZapret = async () => {
+    if (updatingZapret) return;
+    const ext = getAppExt();
+    if (!ext?.UpdateZapret) {
+      toastStore.show('Доступно только в Windows-сборке', 3000);
+      return;
+    }
+    setUpdatingZapret(true);
+    toastStore.show('Скачивание и установка обновления Zapret...', 3500);
+    try {
+      const updated = await ext.UpdateZapret();
+      setZapretInfo(updated);
+      if (updated.selected) {
+        update('zapretStrategy', updated.selected);
+      }
+      toastStore.show(
+        `Zapret успешно обновлён до версии ${updated.installedVersion || updated.latestVersion}`,
+        3500,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка обновления Zapret: ${msg}`, 4500);
+    } finally {
+      setUpdatingZapret(false);
     }
   };
 
@@ -279,6 +358,16 @@ export default function ForkSettings() {
   const currentStrategy =
     settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
 
+  const zapretInstalled = zapretInfo?.installedVersion || '';
+  const zapretRecommended = zapretInfo?.recommendedVersion || '1.10.4';
+  const zapretLatest = zapretInfo?.latestVersion || '';
+  const canUpdateZapret =
+    Boolean(zapretInfo?.found) &&
+    Boolean(zapretLatest) &&
+    (Boolean(zapretInfo?.updateAvailable) ||
+      !zapretInstalled ||
+      zapretInstalled.toLowerCase() !== zapretLatest.toLowerCase());
+
   return (
     <div className="fs-page">
       <div className="fs-header">
@@ -337,12 +426,100 @@ export default function ForkSettings() {
                 Авто (рядом с .exe)
               </button>
             )}
-            <button type="button" className="fs-btn" onClick={() => void refreshZapret()}>
-              <IconRefresh size={14} />
-              Обновить
+            <button type="button" className="fs-btn" onClick={() => void handleCheckZapretVersion()} disabled={checkingZapretVer || updatingZapret}>
+              <IconRefresh size={14} className={checkingZapretVer ? 'fs-spin' : undefined} />
+              {checkingZapretVer ? 'Проверка...' : 'Проверить'}
             </button>
           </div>
         </div>
+
+        {zapretInfo?.found && (
+          <div
+            className="fs-proxy-box"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                gap: 10,
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 11, opacity: 0.72 }}>Текущая версия</div>
+                <div style={{ fontSize: 13, fontWeight: 700, fontFamily: 'monospace', marginTop: 2 }}>
+                  {zapretInstalled || 'неизвестна'}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, opacity: 0.72 }}>Рекомендуемая</div>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    fontFamily: 'monospace',
+                    marginTop: 2,
+                    color: '#3b82f6',
+                  }}
+                >
+                  {zapretRecommended}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, opacity: 0.72 }}>Последняя (GitHub)</div>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    fontFamily: 'monospace',
+                    marginTop: 2,
+                    color: canUpdateZapret ? '#f59e0b' : '#10b981',
+                  }}
+                >
+                  {checkingZapretVer ? '...' : zapretLatest || '—'}
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                paddingTop: 8,
+                borderTop: '1px solid rgba(148, 163, 184, 0.2)',
+              }}
+            >
+              <span style={{ fontSize: 11, opacity: 0.78 }}>
+                {canUpdateZapret
+                  ? `Доступно обновление Zapret (${zapretInstalled || 'текущая'} → ${zapretLatest}). Совместимо с вашим .ps1 скриптом, zapret.version и бэкапом zapret_backup.`
+                  : 'Установлена актуальная версия Zapret (синхронизировано с zapret.version).'}
+              </span>
+              {canUpdateZapret && (
+                <button
+                  type="button"
+                  className="fs-btn"
+                  disabled={updatingZapret}
+                  onClick={() => void handleUpdateZapret()}
+                  style={{
+                    background: '#2563eb',
+                    color: '#ffffff',
+                    borderColor: '#2563eb',
+                  }}
+                >
+                  <IconRefresh size={14} className={updatingZapret ? 'fs-spin' : undefined} />
+                  {updatingZapret ? 'Обновление...' : `Обновить Zapret до ${zapretLatest}`}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="fs-row">
           <div className="fs-row-text">

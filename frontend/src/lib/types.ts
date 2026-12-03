@@ -20,6 +20,11 @@ export interface ZapretInfo {
   winwsPath: string;
   strategies: string[];
   selected: string;
+  installedVersion?: string;
+  recommendedVersion?: string;
+  latestVersion?: string;
+  updateAvailable?: boolean;
+  updateError?: string;
 }
 
 export interface AppSettings {
