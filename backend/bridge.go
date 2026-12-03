@@ -135,13 +135,13 @@ func (b *Bridge) connectZapret(params ConnectParams, sessID uint64) error {
 		if err := wg.SyncProxyStandby(true, port); err != nil {
 			b.onEvent("log", "WARN", fmt.Sprintf("[Zapret] Не удалось поднять SOCKS5 127.0.0.1:%d: %v", port, err))
 		} else {
-			b.onEvent("log", "INFO", fmt.Sprintf("[Zapret] SOCKS5 127.0.0.1:%d активен для mihomo (трафик обрабатывается Zapret)", port))
+			b.onEvent("log", "INFO", fmt.Sprintf("[Zapret] SOCKS5 127.0.0.1:%d активен для mihomo (трафик через физический адаптер + Zapret)", port))
 		}
 	} else {
 		wg.SetProxyMode(false, params.ProxyPort)
 	}
 
-	err := zapret.Start(zDir, zStrat, func(level, msg string) {
+	err := zapret.Start(zDir, zStrat, params.ProxyMode, func(level, msg string) {
 		b.onEvent("log", level, msg)
 	}, func(waitErr error) {
 		b.mu.Lock()

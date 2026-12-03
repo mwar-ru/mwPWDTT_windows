@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,12 +22,11 @@ type tunnelDialer interface {
 type directDialer struct{}
 
 func (directDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, network, address)
+	return dialDirectPhysical(ctx, network, address)
 }
 
 func (directDialer) LookupContextHost(ctx context.Context, host string) ([]string, error) {
-	return net.DefaultResolver.LookupHost(ctx, host)
+	return lookupHostPhysical(ctx, host)
 }
 
 type socks5Server struct {
@@ -319,13 +320,37 @@ func (s *socks5Server) handleConn(c net.Conn) {
 }
 
 func (s *socks5Server) handleTCPConnect(c net.Conn, host string, port uint16) {
+	d := s.getDialer()
+	var initialPayload []byte
+
+	// If mihomo forwarded a raw unmapped Fake-IP (198.18.0.0/15), accept the SOCKS5
+	// connect first and peek TLS ClientHello SNI or HTTP Host header to recover the domain.
+	if isFakeIPString(host) {
+		sendSocksReply(c, 0x00, net.IPv4(127, 0, 0, 1), 0)
+		peekBuf := make([]byte, 4096)
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, rerr := c.Read(peekBuf)
+		_ = c.SetReadDeadline(time.Time{})
+		if rerr != nil || n == 0 {
+			return
+		}
+		initialPayload = peekBuf[:n]
+		sniffed := sniffDomainFromPayload(initialPayload)
+		if sniffed == "" {
+			return
+		}
+		host = sniffed
+	}
+
 	dialCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 	defer cancel()
 
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
-	up, err := s.getDialer().DialContext(dialCtx, "tcp", target)
+	up, err := d.DialContext(dialCtx, "tcp", target)
 	if err != nil {
-		sendSocksReply(c, 0x05, net.IPv4zero, 0)
+		if len(initialPayload) == 0 {
+			sendSocksReply(c, 0x05, net.IPv4zero, 0)
+		}
 		return
 	}
 	if !s.trackCloser(up) {
@@ -336,7 +361,13 @@ func (s *socks5Server) handleTCPConnect(c net.Conn, host string, port uint16) {
 		_ = up.Close()
 	}()
 
-	sendSocksReply(c, 0x00, net.IPv4(127, 0, 0, 1), 0)
+	if len(initialPayload) == 0 {
+		sendSocksReply(c, 0x00, net.IPv4(127, 0, 0, 1), 0)
+	} else {
+		if _, werr := up.Write(initialPayload); werr != nil {
+			return
+		}
+	}
 
 	done := make(chan struct{}, 2)
 	go func() {
@@ -351,6 +382,107 @@ func (s *socks5Server) handleTCPConnect(c net.Conn, host string, port uint16) {
 	case <-done:
 	case <-s.ctx.Done():
 	}
+}
+
+// sniffDomainFromPayload extracts the server name from a TLS ClientHello (SNI extension)
+// or an HTTP Host header when mihomo sends a raw Fake-IP (198.18.0.0/15).
+func sniffDomainFromPayload(data []byte) string {
+	if sni := extractTLSClientHelloSNI(data); sni != "" {
+		return sni
+	}
+	return extractHTTPHostHeader(data)
+}
+
+func extractTLSClientHelloSNI(b []byte) string {
+	// TLS record header: ContentType(0x16 Handshake), Version(2), Length(2)
+	if len(b) < 43 || b[0] != 0x16 {
+		return ""
+	}
+	recLen := int(binary.BigEndian.Uint16(b[3:5]))
+	if len(b) < 5+recLen {
+		recLen = len(b) - 5
+	}
+	p := b[5 : 5+recLen]
+	// HandshakeType(0x01 ClientHello), Length(3), Version(2), Random(32)
+	if len(p) < 38 || p[0] != 0x01 {
+		return ""
+	}
+	pos := 38
+	if pos >= len(p) {
+		return ""
+	}
+	sessIDLen := int(p[pos])
+	pos += 1 + sessIDLen
+	if pos+2 > len(p) {
+		return ""
+	}
+	cipherLen := int(binary.BigEndian.Uint16(p[pos : pos+2]))
+	pos += 2 + cipherLen
+	if pos+1 > len(p) {
+		return ""
+	}
+	compLen := int(p[pos])
+	pos += 1 + compLen
+	if pos+2 > len(p) {
+		return ""
+	}
+	extTotalLen := int(binary.BigEndian.Uint16(p[pos : pos+2]))
+	pos += 2
+	end := pos + extTotalLen
+	if end > len(p) {
+		end = len(p)
+	}
+	for pos+4 <= end {
+		extType := binary.BigEndian.Uint16(p[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(p[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > end {
+			break
+		}
+		if extType == 0x0000 && extLen >= 5 {
+			listLen := int(binary.BigEndian.Uint16(p[pos : pos+2]))
+			q := pos + 2
+			listEnd := q + listLen
+			if listEnd > pos+extLen {
+				listEnd = pos + extLen
+			}
+			for q+3 <= listEnd {
+				nameType := p[q]
+				nameLen := int(binary.BigEndian.Uint16(p[q+1 : q+3]))
+				q += 3
+				if q+nameLen > listEnd {
+					break
+				}
+				if nameType == 0x00 && nameLen > 0 {
+					return strings.TrimSpace(string(p[q : q+nameLen]))
+				}
+				q += nameLen
+			}
+		}
+		pos += extLen
+	}
+	return ""
+}
+
+func extractHTTPHostHeader(b []byte) string {
+	idx := bytes.Index(b, []byte("\r\n"))
+	if idx <= 0 {
+		return ""
+	}
+	lines := strings.Split(string(b), "\r\n")
+	for _, line := range lines[1:] {
+		if line == "" {
+			break
+		}
+		if len(line) > 5 && strings.EqualFold(line[:5], "Host:") {
+			h := strings.TrimSpace(line[5:])
+			if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+				return hostOnly
+			}
+			return h
+		}
+	}
+	return ""
 }
 
 func (s *socks5Server) handleUDPAssociate(tcpConn net.Conn) {

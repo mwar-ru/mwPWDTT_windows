@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -424,6 +425,137 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 	return filepath.Clean(exeCandidate), tokens[winwsIdx+1:], nil
 }
 
+func buildWinDivertPortClause(field, spec string) string {
+	var parts []string
+	for _, raw := range strings.Split(spec, ",") {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		neg := false
+		if strings.HasPrefix(item, "~") {
+			neg = true
+			item = strings.TrimSpace(item[1:])
+		}
+		if loStr, hiStr, ok := strings.Cut(item, "-"); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 == nil && err2 == nil && lo > 0 && hi >= lo {
+				if neg {
+					parts = append(parts, fmt.Sprintf("(%s < %d or %s > %d)", field, lo, field, hi))
+				} else {
+					parts = append(parts, fmt.Sprintf("(%s >= %d and %s <= %d)", field, lo, field, hi))
+				}
+			}
+			continue
+		}
+		p, err := strconv.Atoi(item)
+		if err == nil && p > 0 {
+			if neg {
+				parts = append(parts, fmt.Sprintf("(%s != %d)", field, p))
+			} else {
+				parts = append(parts, fmt.Sprintf("(%s == %d)", field, p))
+			}
+		}
+	}
+	return strings.Join(parts, " or ")
+}
+
+// BuildZapretProxyRawFilter creates a WinDivert filter for winws.exe (--wf-raw) that
+// restricts DPI desync exclusively to traffic leaving/entering the physical NIC on our
+// SOCKS5 proxy's dedicated source port pool (45000..45999) and excludes mihomo's Fake-IP (198.18.0.0/15).
+func BuildZapretProxyRawFilter(tcpSpec, udpSpec string, physIfIndex uint32, portMin, portMax int) string {
+	tcpOutPorts := buildWinDivertPortClause("tcp.DstPort", tcpSpec)
+	tcpInPorts := buildWinDivertPortClause("tcp.SrcPort", tcpSpec)
+	udpOutPorts := buildWinDivertPortClause("udp.DstPort", udpSpec)
+
+	var outBranches []string
+	if tcpOutPorts != "" {
+		outBranches = append(outBranches,
+			fmt.Sprintf("(tcp and tcp.SrcPort >= %d and tcp.SrcPort <= %d and (tcp.Syn or tcp.Rst or tcp.Fin or tcp.PayloadLength>0) and (%s))",
+				portMin, portMax, tcpOutPorts))
+	}
+	if udpOutPorts != "" {
+		outBranches = append(outBranches,
+			fmt.Sprintf("(udp and udp.SrcPort >= %d and udp.SrcPort <= %d and (%s))",
+				portMin, portMax, udpOutPorts))
+	}
+
+	var dirBranches []string
+	if len(outBranches) > 0 {
+		dirBranches = append(dirBranches, fmt.Sprintf("(outbound and (%s))", strings.Join(outBranches, " or ")))
+	}
+	if tcpInPorts != "" {
+		dirBranches = append(dirBranches,
+			fmt.Sprintf("(inbound and tcp and tcp.DstPort >= %d and tcp.DstPort <= %d and (tcp.Ack and tcp.Syn or tcp.Rst or tcp.Fin) and (%s))",
+				portMin, portMax, tcpInPorts))
+	}
+
+	if len(dirBranches) == 0 {
+		return ""
+	}
+
+	ifPrefix := ""
+	if physIfIndex > 0 {
+		ifPrefix = fmt.Sprintf("ifIdx == %d and ", physIfIndex)
+	}
+
+	lanExcludeOut := "outbound and (((ip.DstAddr < 127.0.0.1 or ip.DstAddr > 127.255.255.255) and (ip.DstAddr < 10.0.0.0 or ip.DstAddr > 10.255.255.255) and (ip.DstAddr < 192.168.0.0 or ip.DstAddr > 192.168.255.255) and (ip.DstAddr < 172.16.0.0 or ip.DstAddr > 172.31.255.255) and (ip.DstAddr < 169.254.0.0 or ip.DstAddr > 169.254.255.255) and (ip.DstAddr < 198.18.0.0 or ip.DstAddr > 198.19.255.255)) or ((ipv6.DstAddr > ::1) and (ipv6.DstAddr < 2001::0 or ipv6.DstAddr >= 2001:1::0) and (ipv6.DstAddr < fc00::0 or ipv6.DstAddr >= fe00::0) and (ipv6.DstAddr < fe80::0 or ipv6.DstAddr >= fec0::0) and (ipv6.DstAddr < ff00::0 or ipv6.DstAddr >= ffff::0)))"
+	lanExcludeIn := "inbound and (((ip.SrcAddr < 127.0.0.1 or ip.SrcAddr > 127.255.255.255) and (ip.SrcAddr < 10.0.0.0 or ip.SrcAddr > 10.255.255.255) and (ip.SrcAddr < 192.168.0.0 or ip.SrcAddr > 192.168.255.255) and (ip.SrcAddr < 172.16.0.0 or ip.SrcAddr > 172.31.255.255) and (ip.SrcAddr < 169.254.0.0 or ip.SrcAddr > 169.254.255.255) and (ip.SrcAddr < 198.18.0.0 or ip.SrcAddr > 198.19.255.255)) or ((ipv6.SrcAddr > ::1) and (ipv6.SrcAddr < 2001::0 or ipv6.SrcAddr >= 2001:1::0) and (ipv6.SrcAddr < fc00::0 or ipv6.SrcAddr >= fe00::0) and (ipv6.SrcAddr < fe80::0 or ipv6.SrcAddr >= fec0::0) and (ipv6.SrcAddr < ff00::0 or ipv6.SrcAddr >= ffff::0)))"
+
+	return fmt.Sprintf("!impostor and !loopback and %s(%s) and (%s or %s)",
+		ifPrefix,
+		strings.Join(dirBranches, " or "),
+		lanExcludeOut,
+		lanExcludeIn,
+	)
+}
+
+func applyZapretRuntimeFilter(args []string, physIfIndex uint32, proxyOnly bool) []string {
+	if !proxyOnly {
+		if physIfIndex == 0 {
+			return args
+		}
+		for _, a := range args {
+			if strings.HasPrefix(strings.ToLower(a), "--wf-iface=") {
+				return args
+			}
+		}
+		return append([]string{fmt.Sprintf("--wf-iface=%d", physIfIndex)}, args...)
+	}
+
+	var tcpSpec, udpSpec string
+	var rest []string
+	for _, a := range args {
+		lower := strings.ToLower(a)
+		switch {
+		case strings.HasPrefix(lower, "--wf-tcp="):
+			tcpSpec = a[len("--wf-tcp="):]
+		case strings.HasPrefix(lower, "--wf-udp="):
+			udpSpec = a[len("--wf-udp="):]
+		case strings.HasPrefix(lower, "--wf-iface="),
+			strings.HasPrefix(lower, "--wf-raw="),
+			strings.HasPrefix(lower, "--wf-raw-part="):
+		// replaced by scoped proxy --wf-raw filter
+		default:
+			rest = append(rest, a)
+		}
+	}
+
+	if tcpSpec == "" {
+		tcpSpec = "80,443"
+	}
+	if udpSpec == "" {
+		udpSpec = "443"
+	}
+
+	rawFilter := BuildZapretProxyRawFilter(tcpSpec, udpSpec, physIfIndex, ZapretProxyPortMin, ZapretProxyPortMax)
+	if rawFilter == "" {
+		return args
+	}
+	return append([]string{"--wf-raw=" + rawFilter}, rest...)
+}
+
 func fileExists(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && !fi.IsDir()
@@ -465,7 +597,7 @@ type zapretRunner struct {
 
 var zapret = &zapretRunner{}
 
-func (z *zapretRunner) Start(customDir, strategy string, logf func(level, msg string), onExit func(err error)) error {
+func (z *zapretRunner) Start(customDir, strategy string, proxyOnly bool, logf func(level, msg string), onExit func(err error)) error {
 	z.Stop()
 
 	info := DiscoverZapret(customDir, strategy)
@@ -481,6 +613,9 @@ func (z *zapretRunner) Start(customDir, strategy string, logf func(level, msg st
 	if err != nil {
 		return err
 	}
+
+	physIfIdx := DetectPhysicalIfIndex()
+	args = applyZapretRuntimeFilter(args, physIfIdx, proxyOnly)
 
 	cmd := exec.Command(exePath, args...)
 	binWorkDir := filepath.Dir(exePath)
@@ -508,7 +643,13 @@ func (z *zapretRunner) Start(customDir, strategy string, logf func(level, msg st
 	z.mu.Unlock()
 
 	if logf != nil {
-		logf("INFO", fmt.Sprintf("[Zapret] Стратегия «%s» запущена скрыто (PID %d)", strings.TrimSuffix(chosen, ".bat"), cmd.Process.Pid))
+		modeNote := "глобальный режим"
+		if proxyOnly {
+			modeNote = fmt.Sprintf("режим Прокси mihomo, порты %d-%d, IfIdx=%d", ZapretProxyPortMin, ZapretProxyPortMax, physIfIdx)
+		} else if physIfIdx > 0 {
+			modeNote = fmt.Sprintf("глобальный режим, физический IfIdx=%d", physIfIdx)
+		}
+		logf("INFO", fmt.Sprintf("[Zapret] Стратегия «%s» запущена скрыто (PID %d, %s)", strings.TrimSuffix(chosen, ".bat"), cmd.Process.Pid, modeNote))
 	}
 
 	go func(c *exec.Cmd, ch chan struct{}, buf *bytes.Buffer) {

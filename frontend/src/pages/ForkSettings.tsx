@@ -39,6 +39,7 @@ type WailsAppExt = {
   GetZapretInfo?: () => Promise<ZapretInfo>;
   CheckZapretUpdate?: () => Promise<ZapretInfo>;
   UpdateZapret?: () => Promise<ZapretInfo>;
+  InstallZapretVersion?: (targetVersion: string) => Promise<ZapretInfo>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
   PickZapretDirDialog?: () => Promise<string>;
 };
@@ -221,12 +222,42 @@ export default function ForkSettings() {
         update('zapretStrategy', updated.selected);
       }
       toastStore.show(
-        `Zapret успешно обновлён до версии ${updated.installedVersion || updated.latestVersion}`,
+        `Zapret успешно обновлён до версии ${updated.installedVersion || updated.latestVersion} (записано в zapret.version)`,
         3500,
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       toastStore.show(`Ошибка обновления Zapret: ${msg}`, 4500);
+    } finally {
+      setUpdatingZapret(false);
+    }
+  };
+
+  const handleInstallRecommendedZapret = async () => {
+    if (updatingZapret) return;
+    const ext = getAppExt();
+    const recVer = zapretInfo?.recommendedVersion || '1.10.4';
+    if (!ext?.InstallZapretVersion && !ext?.UpdateZapret) {
+      toastStore.show('Доступно только в Windows-сборке', 3000);
+      return;
+    }
+    setUpdatingZapret(true);
+    toastStore.show(`Скачивание и установка рекомендуемой версии Zapret v${recVer}...`, 3500);
+    try {
+      const updated = ext.InstallZapretVersion
+        ? await ext.InstallZapretVersion(recVer)
+        : await ext.UpdateZapret!();
+      setZapretInfo(updated);
+      if (updated.selected) {
+        update('zapretStrategy', updated.selected);
+      }
+      toastStore.show(
+        `Установлена рекомендуемая версия Zapret v${updated.installedVersion || recVer} (записано в zapret.version)`,
+        3500,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка установки Zapret v${recVer}: ${msg}`, 4500);
     } finally {
       setUpdatingZapret(false);
     }
@@ -501,22 +532,38 @@ export default function ForkSettings() {
                   ? `Доступно обновление Zapret (${zapretInstalled || 'текущая'} → ${zapretLatest}). Совместимо с вашим .ps1 скриптом, zapret.version и бэкапом zapret_backup.`
                   : 'Установлена актуальная версия Zapret (синхронизировано с zapret.version).'}
               </span>
-              {canUpdateZapret && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {canUpdateZapret && (
+                  <button
+                    type="button"
+                    className="fs-btn"
+                    disabled={updatingZapret}
+                    onClick={() => void handleUpdateZapret()}
+                    style={{
+                      background: '#2563eb',
+                      color: '#ffffff',
+                      borderColor: '#2563eb',
+                    }}
+                  >
+                    <IconRefresh size={14} className={updatingZapret ? 'fs-spin' : undefined} />
+                    {updatingZapret ? 'Установка...' : `Обновить до v${zapretLatest}`}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="fs-btn"
                   disabled={updatingZapret}
-                  onClick={() => void handleUpdateZapret()}
-                  style={{
-                    background: '#2563eb',
-                    color: '#ffffff',
-                    borderColor: '#2563eb',
-                  }}
+                  onClick={() => void handleInstallRecommendedZapret()}
+                  title={`Скачать с GitHub и начисто установить рекомендуемую версию v${zapretRecommended} с записью в zapret.version`}
                 >
                   <IconRefresh size={14} className={updatingZapret ? 'fs-spin' : undefined} />
-                  {updatingZapret ? 'Обновление...' : `Обновить Zapret до ${zapretLatest}`}
+                  {updatingZapret
+                    ? 'Установка...'
+                    : zapretInstalled === zapretRecommended
+                      ? `Переустановить v${zapretRecommended} (рек.)`
+                      : `Откатить до v${zapretRecommended} (рек.)`}
                 </button>
-              )}
+              </div>
             </div>
           </div>
         )}

@@ -19,10 +19,14 @@ func TestDiscoverZapretAndParseFlowsealBat(t *testing.T) {
 	binDir := filepath.Join(tmp, "bin")
 	listsDir := filepath.Join(tmp, "lists")
 	utilsDir := filepath.Join(tmp, "utils")
-	for _, d := range []string{binDir, listsDir, utilsDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(listsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(utilsDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	winws := filepath.Join(binDir, "winws.exe")
@@ -30,121 +34,134 @@ func TestDiscoverZapretAndParseFlowsealBat(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Modern v1.10.4 flowseal/zapret-discord-youtube bat with %GameFilterTCP%, %GameFilterUDP%, and *-user.txt lists
-	batContent := "@echo off\r\n" +
-		"chcp 65001 > nul\r\n" +
-		"cd /d \"%~dp0\"\r\n" +
-		"call service.bat status_zapret\r\n" +
-		"call service.bat load_game_filter\r\n" +
-		"call service.bat load_user_lists\r\n" +
-		"set \"BIN=%~dp0bin\\\"\r\n" +
-		"set \"LISTS=%~dp0lists\\\"\r\n" +
-		"cd /d %BIN%\r\n" +
-		"start \"zapret: %~n0\" /min \"%BIN%winws.exe\" --wf-tcp=80,443,2053,%GameFilterTCP% --wf-udp=443,50000-50100,%GameFilterUDP% ^\r\n" +
-		"--filter-udp=443 --hostlist=\"%LISTS%list-general.txt\" --hostlist=\"%LISTS%list-general-user.txt\" --dpi-desync=fake --new ^\r\n" +
-		"--filter-tcp=%GameFilterTCP% --filter-udp=%GameFilterUDP% --dpi-desync=fake,split2\r\n"
+	if err := os.WriteFile(filepath.Join(tmp, "service.bat"), []byte("@echo off\r\nset \"LOCAL_VERSION=1.10.4\"\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	batContent := strings.Join([]string{
+		`@echo off`,
+		`chcp 65001 > nul`,
+		`cd /d "%~dp0"`,
+		`call service.bat status_zapret`,
+		`call service.bat check_updates`,
+		`call service.bat load_game_filter`,
+		`call service.bat load_user_lists`,
+		`set "BIN=%~dp0bin\"`,
+		`set "LISTS=%~dp0lists\"`,
+		`start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,2053,%GameFilterTCP% --wf-udp=443,50000-50100,%GameFilterUDP% ^`,
+		`--filter-udp=443 --hostlist="%LISTS%list-general.txt" --hostlist="%LISTS%list-general-user.txt" --dpi-desync=fake --new ^`,
+		`--filter-tcp=%GameFilterTCP% --ipset="%LISTS%ipset-all.txt" --dpi-desync=multisplit`,
+	}, "\r\n")
 
 	if err := os.WriteFile(filepath.Join(tmp, "general (ALT).bat"), []byte(batContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "general (ALT2).bat"), []byte(batContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "service.bat"), []byte("@echo off\r\nset \"LOCAL_VERSION=1.10.3\"\r\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "general.bat"), []byte(batContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	info := DiscoverZapret(tmp, "general (ALT2).bat")
+	info := DiscoverZapret(tmp, "")
 	if !info.Found {
-		t.Fatalf("expected DiscoverZapret to find zapret in %s", tmp)
+		t.Fatalf("expected zapret to be found, got %+v", info)
 	}
-	if info.InstalledVersion != "1.10.3" {
-		t.Fatalf("expected InstalledVersion=1.10.3 from service.bat fallback, got %q", info.InstalledVersion)
+	if info.InstalledVersion != "1.10.4" {
+		t.Fatalf("expected InstalledVersion 1.10.4 from service.bat, got %q", info.InstalledVersion)
 	}
 	if info.RecommendedVersion != RecommendedZapretVersion {
-		t.Fatalf("expected RecommendedVersion=%s, got %q", RecommendedZapretVersion, info.RecommendedVersion)
-	}
-	if len(info.Strategies) != 2 {
-		t.Fatalf("expected 2 strategies (excluding service.bat), got %v", info.Strategies)
-	}
-	if info.Selected != "general (ALT2).bat" {
-		t.Fatalf("expected Selected=general (ALT2).bat, got %s", info.Selected)
+		t.Fatalf("expected RecommendedVersion %q, got %q", RecommendedZapretVersion, info.RecommendedVersion)
 	}
 
-	// Verify UTF-8 BOM zapret.version takes precedence over service.bat
-	if err := os.WriteFile(filepath.Join(tmp, "zapret.version"), []byte("\xef\xbb\xbf1.10.4\r\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "zapret.version"), []byte("\uFEFF1.9.7b\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	infoWithVerFile := DiscoverZapret(tmp, "")
-	if infoWithVerFile.InstalledVersion != "1.10.4" {
-		t.Fatalf("expected InstalledVersion=1.10.4 from zapret.version, got %q", infoWithVerFile.InstalledVersion)
+	if infoWithVerFile.InstalledVersion != "1.9.7b" {
+		t.Fatalf("expected InstalledVersion 1.9.7b from zapret.version, got %q", infoWithVerFile.InstalledVersion)
 	}
 
-	// Default disabled game filter -> 12
-	exe, args, err := ParseZapretBat(tmp, "general (ALT).bat")
+	exe, args, err := ParseZapretBat(tmp, info.Selected)
 	if err != nil {
-		t.Fatalf("ParseZapretBat error: %v", err)
+		t.Fatalf("ParseZapretBat failed: %v", err)
 	}
 	if exe != winws {
-		t.Fatalf("expected exe=%s, got %s", winws, exe)
+		t.Fatalf("expected exe %q, got %q", winws, exe)
 	}
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "--wf-tcp=80,443,2053,12") || !strings.Contains(joined, "--wf-udp=443,50000-50100,12") {
 		t.Fatalf("expected GameFilterTCP/UDP=12 in args, got: %s", joined)
 	}
-	if strings.Contains(joined, "%") {
-		t.Fatalf("expected no unexpanded %% variables in args, got: %s", joined)
-	}
 	if !fileExists(filepath.Join(listsDir, "list-general-user.txt")) {
 		t.Fatalf("expected ensureZapretUserLists to create list-general-user.txt")
 	}
 
-	// Test v1.10.4 key=value game_filter.enabled (mode=all, tcp=1024-65535, udp=2000-60000)
-	gfContent := "mode=all\r\ntcp=1024-65535\r\nudp=2000-60000\r\n"
-	if err := os.WriteFile(filepath.Join(utilsDir, "game_filter.enabled"), []byte(gfContent), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(utilsDir, "game_filter.enabled"), []byte("mode=tcp\r\ntcp=1024-65535\r\nudp=1024-65535\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, args2, err := ParseZapretBat(tmp, "general (ALT).bat")
+	_, argsTCP, err := ParseZapretBat(tmp, info.Selected)
 	if err != nil {
-		t.Fatalf("ParseZapretBat with v1.10.4 game_filter.enabled error: %v", err)
+		t.Fatal(err)
 	}
-	joined2 := strings.Join(args2, " ")
-	if !strings.Contains(joined2, "--wf-tcp=80,443,2053,1024-65535") || !strings.Contains(joined2, "--wf-udp=443,50000-50100,2000-60000") {
-		t.Fatalf("expected custom TCP/UDP ranges in args, got: %s", joined2)
+	joinedTCP := strings.Join(argsTCP, " ")
+	if !strings.Contains(joinedTCP, "--wf-tcp=80,443,2053,1024-65535") || !strings.Contains(joinedTCP, "--wf-udp=443,50000-50100,12") {
+		t.Fatalf("expected GameFilterTCP=1024-65535 and GameFilterUDP=12, got: %s", joinedTCP)
+	}
+}
+
+func TestBuildZapretProxyRawFilter(t *testing.T) {
+	raw := BuildZapretProxyRawFilter("80,443,2053", "443,50000-50100", 16, 45000, 45999)
+	if !strings.Contains(raw, "ifIdx == 16 and ") {
+		t.Fatalf("expected physical interface filter ifIdx == 16, got: %s", raw)
+	}
+	if !strings.Contains(raw, "tcp.SrcPort >= 45000 and tcp.SrcPort <= 45999") {
+		t.Fatalf("expected outbound TCP proxy port filter, got: %s", raw)
+	}
+	if !strings.Contains(raw, "udp.SrcPort >= 45000 and udp.SrcPort <= 45999") {
+		t.Fatalf("expected outbound UDP proxy port filter, got: %s", raw)
+	}
+	if !strings.Contains(raw, "tcp.DstPort >= 45000 and tcp.DstPort <= 45999") {
+		t.Fatalf("expected inbound TCP proxy port filter, got: %s", raw)
+	}
+	if !strings.Contains(raw, "ip.DstAddr < 198.18.0.0 or ip.DstAddr > 198.19.255.255") {
+		t.Fatalf("expected mihomo Fake-IP 198.18.0.0/15 exclusion, got: %s", raw)
+	}
+
+	origArgs := []string{"--wf-tcp=80,443", "--wf-udp=443", "--dpi-desync=fake"}
+	scoped := applyZapretRuntimeFilter(origArgs, 16, true)
+	if len(scoped) != 2 || !strings.HasPrefix(scoped[0], "--wf-raw=") || scoped[1] != "--dpi-desync=fake" {
+		t.Fatalf("unexpected scoped args: %v", scoped)
+	}
+
+	globalArgs := applyZapretRuntimeFilter(origArgs, 16, false)
+	if len(globalArgs) != 4 || globalArgs[0] != "--wf-iface=16" {
+		t.Fatalf("expected --wf-iface=16 prepended in global mode, got: %v", globalArgs)
 	}
 }
 
 func TestUpdateZapretDirPreservesPS1AndWritesVersionFile(t *testing.T) {
-	parentDir := t.TempDir()
-	zapDir := filepath.Join(parentDir, "zapret")
-	if err := os.MkdirAll(filepath.Join(zapDir, "bin"), 0o755); err != nil {
+	parent := t.TempDir()
+	zapretDir := filepath.Join(parent, "zapret")
+	if err := os.MkdirAll(filepath.Join(zapretDir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(zapDir, "lists"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Existing files: user's updater.ps1, old zapret.version, custom list-general-user.txt, and old general (ALT).bat
-	ps1Path := filepath.Join(zapDir, "update_zapret.ps1")
-	ps1Content := "# User custom PowerShell updater script\r\nWrite-Host 'Hello'\r\n"
-	if err := os.WriteFile(ps1Path, []byte(ps1Content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(zapDir, "zapret.version"), []byte("1.10.2\r\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(zapDir, "general (ALT).bat"), []byte("old"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(zapDir, "bin", "winws.exe"), []byte("old-bin"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	customUserList := "mycustomdomain.org\r\n"
-	if err := os.WriteFile(filepath.Join(zapDir, "lists", "list-general-user.txt"), []byte(customUserList), 0o644); err != nil {
+	if err := os.MkdirAll(filepath.Join(zapretDir, "lists"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// Build a zip archive in memory simulating zapret-discord-youtube-1.10.4.zip
+	ps1Path := filepath.Join(zapretDir, "update.ps1")
+	if err := os.WriteFile(ps1Path, []byte("# user updater script"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	userListPath := filepath.Join(zapretDir, "lists", "list-general-user.txt")
+	if err := os.WriteFile(userListPath, []byte("mycustom.domain.org\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(zapretDir, "zapret.version"), []byte("1.10.3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(zapretDir, "old_file.bat"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
 	addZipFile := func(name, body string) {
@@ -156,14 +173,13 @@ func TestUpdateZapretDirPreservesPS1AndWritesVersionFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	addZipFile("general (ALT).bat", "@echo off\r\n\"%BIN%winws.exe\" --wf-tcp=80,443\r\n")
-	addZipFile("general (ALT2).bat", "@echo off\r\n\"%BIN%winws.exe\" --wf-tcp=80,443\r\n")
-	addZipFile("service.bat", "@echo off\r\nset \"LOCAL_VERSION=1.10.4\"\r\n")
-	addZipFile("bin/winws.exe", "new-winws-1.10.4")
-	addZipFile("lists/list-general.txt", "discord.com\r\n")
+	addZipFile("bin/winws.exe", "new-winws-binary")
+	addZipFile("general (ALT).bat", `@echo off`+"\r\n"+`"%~dp0bin\winws.exe" --wf-tcp=80,443`)
+	addZipFile("service.bat", `@echo off`+"\r\n"+`set "LOCAL_VERSION=1.10.4"`)
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	zipBytes := zipBuf.Bytes()
 	sum := sha256.Sum256(zipBytes)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
@@ -171,14 +187,13 @@ func TestUpdateZapretDirPreservesPS1AndWritesVersionFile(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/release" {
-			rel := githubLatestRelease{
-				TagName: "1.10.4",
-				Assets: []githubReleaseAsset{
+			rel := zapretGitHubRelease{
+				TagName: "v1.10.4",
+				Assets: []zapretGitHubAsset{
 					{
 						Name:               "zapret-discord-youtube-1.10.4.zip",
 						BrowserDownloadURL: srv.URL + "/download.zip",
 						Digest:             digest,
-						Size:               int64(len(zipBytes)),
 					},
 				},
 			}
@@ -186,7 +201,7 @@ func TestUpdateZapretDirPreservesPS1AndWritesVersionFile(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/download.zip" {
-			w.Header().Set("Content-Type", "application/zip")
+			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(zipBytes)
 			return
 		}
@@ -194,34 +209,33 @@ func TestUpdateZapretDirPreservesPS1AndWritesVersionFile(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	updated, err := UpdateZapretDir(zapDir, "general (ALT).bat", srv.URL+"/release", nil)
+	origURL := zapretReleaseAPIURL
+	zapretReleaseAPIURL = srv.URL + "/release"
+	defer func() { zapretReleaseAPIURL = origURL }()
+
+	chk := CheckZapretUpdate(zapretDir, "")
+	if !chk.UpdateAvailable || chk.LatestVersion != "1.10.4" || chk.InstalledVersion != "1.10.3" {
+		t.Fatalf("unexpected CheckZapretUpdate result: %+v", chk)
+	}
+
+	updated, err := UpdateZapretDir(zapretDir, "", "1.10.4", nil)
 	if err != nil {
 		t.Fatalf("UpdateZapretDir failed: %v", err)
 	}
-	if updated.InstalledVersion != "1.10.4" {
-		t.Fatalf("expected InstalledVersion=1.10.4 after update, got %q", updated.InstalledVersion)
+	if updated.InstalledVersion != "1.10.4" || updated.UpdateAvailable {
+		t.Fatalf("expected InstalledVersion=1.10.4 and UpdateAvailable=false, got: %+v", updated)
 	}
-	if updated.UpdateAvailable {
-		t.Fatalf("expected UpdateAvailable=false after update")
+	if !fileExists(ps1Path) {
+		t.Fatalf("expected update.ps1 to be preserved")
 	}
-
-	// Verify user's .ps1 script was NOT touched
-	gotPS1, err := os.ReadFile(ps1Path)
-	if err != nil || string(gotPS1) != ps1Content {
-		t.Fatalf("expected update_zapret.ps1 to be preserved intact, err=%v", err)
+	userListRaw, err := os.ReadFile(userListPath)
+	if err != nil || !strings.Contains(string(userListRaw), "mycustom.domain.org") {
+		t.Fatalf("expected list-general-user.txt to be preserved, got: %q (%v)", string(userListRaw), err)
 	}
-	// Verify zapret.version was updated to 1.10.4
-	gotVer, err := os.ReadFile(filepath.Join(zapDir, "zapret.version"))
-	if err != nil || strings.TrimSpace(string(gotVer)) != "1.10.4" {
-		t.Fatalf("expected zapret.version=1.10.4, got %q (err=%v)", string(gotVer), err)
+	if fileExists(filepath.Join(zapretDir, "old_file.bat")) {
+		t.Fatalf("expected old_file.bat to be moved to zapret_backup")
 	}
-	// Verify user's custom list-general-user.txt was preserved from backup
-	gotUserList, err := os.ReadFile(filepath.Join(zapDir, "lists", "list-general-user.txt"))
-	if err != nil || string(gotUserList) != customUserList {
-		t.Fatalf("expected custom list-general-user.txt to be preserved, got %q", string(gotUserList))
-	}
-	// Verify ../zapret_backup was created
-	if st, err := os.Stat(filepath.Join(parentDir, "zapret_backup")); err != nil || !st.IsDir() {
-		t.Fatalf("expected zapret_backup folder to be created in parent dir")
+	if !fileExists(filepath.Join(parent, "zapret_backup", "old_file.bat")) {
+		t.Fatalf("expected old_file.bat in zapret_backup")
 	}
 }

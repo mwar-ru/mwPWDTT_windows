@@ -14,42 +14,68 @@ import (
 	"time"
 )
 
-// RecommendedZapretVersion — версия Flowseal/zapret-discord-youtube, под которую протестирован парсер и запуск.
-const RecommendedZapretVersion = "1.10.4"
-
 const (
-	zapretGithubReleaseAPI = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest"
-	zapretRawVersionURL    = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt"
-	zapretZipPrefix        = "zapret-discord-youtube-"
-	zapretRequiredBat      = "general (ALT).bat"
-	zapretVersionFileName  = "zapret.version"
+	RecommendedZapretVersion = "1.10.4"
+	zapretLatestReleaseAPI   = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest"
+	zapretTagReleaseAPIFmt   = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/tags/%s"
+	zapretVersionFileName    = "zapret.version"
 )
 
-// readInstalledZapretVersion читает zapret.version (совместимо с пользовательским .ps1 скриптом)
-// или берёт LOCAL_VERSION из service.bat.
+var zapretReleaseAPIURL = zapretLatestReleaseAPI
+
+type zapretGitHubAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest"`
+}
+
+type zapretGitHubRelease struct {
+	TagName string              `json:"tag_name"`
+	Assets  []zapretGitHubAsset `json:"assets"`
+}
+
+func normalizeZapretVersion(v string) string {
+	v = strings.TrimPrefix(v, "\uFEFF")
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(strings.ToLower(v), "v")
+	return strings.TrimSpace(v)
+}
+
+func writeZapretVersionFile(dir, ver string) error {
+	ver = normalizeZapretVersion(ver)
+	if dir == "" || ver == "" {
+		return nil
+	}
+	return os.WriteFile(filepath.Join(dir, zapretVersionFileName), []byte(ver+"\n"), 0o644)
+}
+
+// readInstalledZapretVersion reads zapret.version (compatible with the user's .ps1 updater)
+// and falls back to LOCAL_VERSION=... inside service.bat (persisting zapret.version if missing).
 func readInstalledZapretVersion(dir string) string {
 	if dir == "" {
 		return ""
 	}
 	verFile := filepath.Join(dir, zapretVersionFileName)
 	if raw, err := os.ReadFile(verFile); err == nil {
-		v := strings.TrimSpace(strings.TrimPrefix(string(raw), "\xef\xbb\xbf"))
-		if v != "" {
+		if v := normalizeZapretVersion(string(raw)); v != "" {
 			return v
 		}
 	}
 
 	svcFile := filepath.Join(dir, "service.bat")
 	if raw, err := os.ReadFile(svcFile); err == nil {
-		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		for _, line := range strings.Split(text, "\n") {
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		for _, line := range lines {
 			tl := strings.TrimSpace(line)
 			lower := strings.ToLower(tl)
-			if idx := strings.Index(lower, "local_version="); idx != -1 {
-				val := tl[idx+len("local_version="):]
-				val = strings.Trim(val, "\"' \t")
-				if val != "" {
-					return val
+			if strings.HasPrefix(lower, "set ") && strings.Contains(lower, "local_version=") {
+				_, after, ok := strings.Cut(tl, "=")
+				if ok {
+					after = strings.Trim(after, "\"' \t")
+					if v := normalizeZapretVersion(after); v != "" {
+						_ = writeZapretVersionFile(dir, v)
+						return v
+					}
 				}
 			}
 		}
@@ -57,443 +83,368 @@ func readInstalledZapretVersion(dir string) string {
 	return ""
 }
 
-func normalizeZapretVer(v string) string {
-	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(v), "v"))
-}
-
-type githubReleaseAsset struct {
-	Name               string `json:"name"`
-	BrowserDownloadURL string `json:"browser_download_url"`
-	Digest             string `json:"digest"`
-	Size               int64  `json:"size"`
-}
-
-type githubLatestRelease struct {
-	TagName string               `json:"tag_name"`
-	Assets  []githubReleaseAsset `json:"assets"`
-}
-
-func fetchZapretLatestRelease(apiURL string) (*githubLatestRelease, error) {
-	if apiURL == "" {
-		apiURL = zapretGithubReleaseAPI
-	}
+func fetchZapretReleaseByURL(apiURL string) (zapretGitHubRelease, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 	if err != nil {
-		return nil, err
+		return zapretGitHubRelease{}, err
 	}
-	req.Header.Set("User-Agent", "Zapret-Updater")
+	req.Header.Set("User-Agent", "mwPWDTT-ZapretUpdater")
 	req.Header.Set("Accept", "application/vnd.github+json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return zapretGitHubRelease{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API вернул статус %d", resp.StatusCode)
+		return zapretGitHubRelease{}, fmt.Errorf("GitHub API вернул HTTP %d", resp.StatusCode)
 	}
 
-	var rel githubLatestRelease
+	var rel zapretGitHubRelease
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, err
+		return zapretGitHubRelease{}, err
 	}
-	rel.TagName = strings.TrimSpace(rel.TagName)
-	if rel.TagName == "" {
-		return nil, fmt.Errorf("пустой tag_name в ответе GitHub")
-	}
-	return &rel, nil
+	return rel, nil
 }
 
-func fetchZapretLatestVersionTag() (string, error) {
-	rel, err := fetchZapretLatestRelease(zapretGithubReleaseAPI)
-	if err == nil && rel.TagName != "" {
-		return rel.TagName, nil
-	}
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, reqErr := http.NewRequest(http.MethodGet, zapretRawVersionURL, nil)
-	if reqErr != nil {
-		if err != nil {
-			return "", err
-		}
-		return "", reqErr
-	}
-	req.Header.Set("User-Agent", "Zapret-Updater")
-	req.Header.Set("Cache-Control", "no-cache")
-	resp, doErr := client.Do(req)
-	if doErr != nil {
-		if err != nil {
-			return "", err
-		}
-		return "", doErr
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		if err != nil {
-			return "", err
-		}
-		return "", fmt.Errorf("статус %d при проверке version.txt", resp.StatusCode)
-	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256))
-	if readErr != nil {
-		return "", readErr
-	}
-	tag := strings.TrimSpace(string(body))
-	if tag == "" {
-		return "", fmt.Errorf("не удалось определить последнюю версию Zapret")
-	}
-	return tag, nil
+func fetchLatestZapretRelease() (zapretGitHubRelease, error) {
+	return fetchZapretReleaseByURL(zapretReleaseAPIURL)
 }
 
-// CheckZapretUpdate возвращает DiscoverZapret с заполненными LatestVersion и UpdateAvailable.
+func fetchTargetZapretRelease(targetVersion string) (zapretGitHubRelease, error) {
+	clean := normalizeZapretVersion(targetVersion)
+	if clean == "" || strings.EqualFold(clean, "latest") || zapretReleaseAPIURL != zapretLatestReleaseAPI {
+		return fetchLatestZapretRelease()
+	}
+
+	// Flowseal tags are usually "1.10.4" without "v", try both "1.10.4" and "v1.10.4".
+	for _, tag := range []string{clean, "v" + clean} {
+		rel, err := fetchZapretReleaseByURL(fmt.Sprintf(zapretTagReleaseAPIFmt, tag))
+		if err == nil && normalizeZapretVersion(rel.TagName) != "" {
+			return rel, nil
+		}
+	}
+	return zapretGitHubRelease{}, fmt.Errorf("релиз Zapret версии %s не найден на GitHub", clean)
+}
+
+// CheckZapretUpdate queries GitHub for the latest Flowseal/zapret-discord-youtube release
+// and returns enriched ZapretInfo with InstalledVersion, RecommendedVersion, and LatestVersion.
 func CheckZapretUpdate(customDir, preferredStrategy string) ZapretInfo {
 	info := DiscoverZapret(customDir, preferredStrategy)
-	latest, err := fetchZapretLatestVersionTag()
+	rel, err := fetchLatestZapretRelease()
 	if err != nil {
 		info.UpdateError = err.Error()
 		return info
 	}
+	latest := normalizeZapretVersion(rel.TagName)
 	info.LatestVersion = latest
-	if info.Found && latest != "" {
-		info.UpdateAvailable = info.InstalledVersion == "" || normalizeZapretVer(info.InstalledVersion) != normalizeZapretVer(latest)
+	if latest != "" {
+		if info.InstalledVersion == "" {
+			info.UpdateAvailable = true
+		} else if info.InstalledVersion != latest && isNewer(latest, info.InstalledVersion) {
+			info.UpdateAvailable = true
+		}
 	}
 	return info
 }
 
-// UpdateZapretDir обновляет папку Zapret по тому же алгоритму, что и пользовательский .ps1 скрипт.
-func UpdateZapretDir(customDir, preferredStrategy string, apiURL string, logf func(level, msg string)) (ZapretInfo, error) {
+// UpdateZapretDir downloads and installs either the latest release (when targetVersion == "")
+// or a specific release tag (e.g. "1.10.4" for rollback/reinstall), preserving *.ps1 scripts,
+// user lists, game_filter.enabled, creating ../zapret_backup, and always writing zapret.version.
+func UpdateZapretDir(customDir, preferredStrategy, targetVersion string, logf func(level, msg string)) (ZapretInfo, error) {
+	logMsg := func(level, msg string) {
+		if logf != nil {
+			logf(level, msg)
+		}
+	}
+
 	info := DiscoverZapret(customDir, preferredStrategy)
-	root := strings.TrimSpace(info.ResolvedDir)
-	if root == "" {
-		return info, fmt.Errorf("папка Zapret не задана")
+	targetDir := strings.TrimSpace(info.ResolvedDir)
+	if targetDir == "" {
+		targetDir = strings.TrimSpace(customDir)
 	}
-	if st, err := os.Stat(root); err != nil || !st.IsDir() {
-		return info, fmt.Errorf("папка Zapret не найдена: %s", root)
+	if targetDir == "" {
+		return info, fmt.Errorf("папка zapret не задана — укажите путь в «Настройках mwPWDTT»")
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return info, fmt.Errorf("создание папки %s: %w", targetDir, err)
 	}
 
-	if logf != nil {
-		logf("INFO", "[Zapret] Проверка последнего релиза Flowseal/zapret-discord-youtube...")
-	}
-
-	rel, err := fetchZapretLatestRelease(apiURL)
+	rel, err := fetchTargetZapretRelease(targetVersion)
 	if err != nil {
-		return info, fmt.Errorf("проверка релиза Zapret: %w", err)
+		return info, fmt.Errorf("получение релиза GitHub: %w", err)
 	}
-	latestVersion := rel.TagName
-	expectedZipName := zapretZipPrefix + latestVersion + ".zip"
+	targetVer := normalizeZapretVersion(rel.TagName)
+	if targetVer == "" {
+		return info, fmt.Errorf("пустой тег релиза GitHub")
+	}
 
-	var asset *githubReleaseAsset
+	wantZipName := fmt.Sprintf("zapret-discord-youtube-%s.zip", targetVer)
+	var chosenAsset *zapretGitHubAsset
 	for i := range rel.Assets {
-		if strings.EqualFold(rel.Assets[i].Name, expectedZipName) {
-			asset = &rel.Assets[i]
+		a := &rel.Assets[i]
+		if strings.EqualFold(a.Name, wantZipName) {
+			chosenAsset = a
 			break
 		}
 	}
-	if asset == nil {
+	if chosenAsset == nil {
 		for i := range rel.Assets {
-			lower := strings.ToLower(rel.Assets[i].Name)
-			if strings.HasPrefix(lower, zapretZipPrefix) && strings.HasSuffix(lower, ".zip") {
-				asset = &rel.Assets[i]
+			a := &rel.Assets[i]
+			lower := strings.ToLower(a.Name)
+			if strings.HasPrefix(lower, "zapret-discord-youtube-") && strings.HasSuffix(lower, ".zip") {
+				chosenAsset = a
 				break
 			}
 		}
 	}
-	if asset == nil {
-		return info, fmt.Errorf("в релизе %s не найден архив %s", latestVersion, expectedZipName)
+	if chosenAsset == nil || chosenAsset.BrowserDownloadURL == "" {
+		return info, fmt.Errorf("в релизе %s не найден архив %s", rel.TagName, wantZipName)
 	}
 
-	tempRoot, err := os.MkdirTemp("", "ZapretUpdate_*")
+	if zapret.Stop() {
+		logMsg("INFO", "[Zapret] Остановлен winws.exe перед установкой версии "+targetVer)
+	}
+
+	logMsg("INFO", fmt.Sprintf("[Zapret] Скачивание %s (v%s)...", chosenAsset.Name, targetVer))
+	tmpZip, err := os.CreateTemp("", "zapret-update-*.zip")
 	if err != nil {
-		return info, fmt.Errorf("создание временной папки: %w", err)
+		return info, fmt.Errorf("создание временного файла: %w", err)
 	}
-	defer os.RemoveAll(tempRoot)
+	tmpZipPath := tmpZip.Name()
+	defer os.Remove(tmpZipPath)
 
-	zipPath := filepath.Join(tempRoot, "update.zip")
-	extractPath := filepath.Join(tempRoot, "extracted")
-
-	if logf != nil {
-		logf("INFO", fmt.Sprintf("[Zapret] Скачивание %s (%s)...", asset.Name, latestVersion))
+	dlClient := &http.Client{Timeout: 2 * time.Minute}
+	dlReq, err := http.NewRequest(http.MethodGet, chosenAsset.BrowserDownloadURL, nil)
+	if err != nil {
+		tmpZip.Close()
+		return info, err
 	}
-	if err := downloadZapretArchive(asset.BrowserDownloadURL, zipPath); err != nil {
-		return info, fmt.Errorf("скачивание архива Zapret: %w", err)
+	dlReq.Header.Set("User-Agent", "mwPWDTT-ZapretUpdater")
+	dlResp, err := dlClient.Do(dlReq)
+	if err != nil {
+		tmpZip.Close()
+		return info, fmt.Errorf("скачивание архива: %w", err)
+	}
+	if dlResp.StatusCode != http.StatusOK {
+		dlResp.Body.Close()
+		tmpZip.Close()
+		return info, fmt.Errorf("ошибка скачивания архива: HTTP %d", dlResp.StatusCode)
 	}
 
-	if strings.HasPrefix(strings.ToLower(asset.Digest), "sha256:") {
-		expectedHash := strings.ToLower(strings.TrimSpace(asset.Digest[7:]))
-		actualHash, err := fileSHA256Hex(zipPath)
-		if err != nil {
-			return info, fmt.Errorf("вычисление SHA256: %w", err)
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpZip, hasher), dlResp.Body); err != nil {
+		dlResp.Body.Close()
+		tmpZip.Close()
+		return info, fmt.Errorf("запись архива: %w", err)
+	}
+	dlResp.Body.Close()
+	tmpZip.Close()
+
+	actualHash := strings.ToLower(hex.EncodeToString(hasher.Sum(nil)))
+	if strings.HasPrefix(strings.ToLower(chosenAsset.Digest), "sha256:") {
+		expectedHash := strings.ToLower(strings.TrimPrefix(strings.ToLower(chosenAsset.Digest), "sha256:"))
+		if expectedHash != "" && actualHash != expectedHash {
+			return info, fmt.Errorf("ошибка проверки SHA-256 архива (ожидался %s, получен %s)", expectedHash, actualHash)
 		}
-		if actualHash != expectedHash {
-			return info, fmt.Errorf("ошибка SHA256! Архив повреждён (ожидался %s, получен %s)", expectedHash, actualHash)
-		}
-		if logf != nil {
-			logf("INFO", "[Zapret] SHA256 архива совпадает")
+		logMsg("INFO", "[Zapret] SHA-256 архива успешно проверен")
+	}
+
+	preservedFiles := make(map[string][]byte)
+	for _, relPath := range []string{
+		filepath.Join("lists", "ipset-exclude-user.txt"),
+		filepath.Join("lists", "list-general-user.txt"),
+		filepath.Join("lists", "list-exclude-user.txt"),
+		filepath.Join("utils", "game_filter.enabled"),
+	} {
+		full := filepath.Join(targetDir, relPath)
+		if data, err := os.ReadFile(full); err == nil {
+			preservedFiles[relPath] = data
 		}
 	}
 
-	if err := extractZipArchive(zipPath, extractPath); err != nil {
+	backupDir := filepath.Join(filepath.Dir(targetDir), "zapret_backup")
+	_ = os.RemoveAll(backupDir)
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return info, fmt.Errorf("создание папки бэкапа %s: %w", backupDir, err)
+	}
+
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		return info, fmt.Errorf("чтение папки %s: %w", targetDir, err)
+	}
+
+	var movedNames []string
+	rollback := func() {
+		for _, name := range movedNames {
+			_ = os.RemoveAll(filepath.Join(targetDir, name))
+			_ = os.Rename(filepath.Join(backupDir, name), filepath.Join(targetDir, name))
+		}
+	}
+
+	for _, e := range entries {
+		name := e.Name()
+		lower := strings.ToLower(name)
+		// Keep user's PowerShell scripts and version file intact in targetDir
+		if !e.IsDir() && (strings.HasSuffix(lower, ".ps1") || strings.EqualFold(name, zapretVersionFileName)) {
+			continue
+		}
+		src := filepath.Join(targetDir, name)
+		dst := filepath.Join(backupDir, name)
+		if err := os.Rename(src, dst); err != nil {
+			if copyErr := copyPathRecursive(src, dst); copyErr != nil {
+				rollback()
+				return info, fmt.Errorf("резервное копирование %s: %w", name, err)
+			}
+			_ = os.RemoveAll(src)
+		}
+		movedNames = append(movedNames, name)
+	}
+
+	if err := extractZapretZip(tmpZipPath, targetDir); err != nil {
+		logMsg("WARN", fmt.Sprintf("[Zapret] Ошибка распаковки (%v) — откат из бэкапа...", err))
+		rollback()
 		return info, fmt.Errorf("распаковка архива: %w", err)
 	}
 
-	sourcePath := extractPath
-	if topItems, err := os.ReadDir(extractPath); err == nil && len(topItems) == 1 && topItems[0].IsDir() {
-		sourcePath = filepath.Join(extractPath, topItems[0].Name())
+	for relPath, data := range preservedFiles {
+		dst := filepath.Join(targetDir, relPath)
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		_ = os.WriteFile(dst, data, 0o644)
+	}
+	ensureZapretUserLists(targetDir)
+
+	if err := writeZapretVersionFile(targetDir, targetVer); err != nil {
+		logMsg("WARN", fmt.Sprintf("[Zapret] Не удалось записать %s: %v", zapretVersionFileName, err))
 	}
 
-	if !fileExists(filepath.Join(sourcePath, zapretRequiredBat)) {
-		return info, fmt.Errorf("в архиве не найден %s. Обновление отменено", zapretRequiredBat)
+	logMsg("INFO", fmt.Sprintf("[Zapret] Установлена версия v%s (бэкап: %s)", targetVer, backupDir))
+	updated := CheckZapretUpdate(customDir, preferredStrategy)
+	if updated.InstalledVersion == "" {
+		updated.InstalledVersion = targetVer
 	}
-
-	zapret.Stop()
-
-	backupPath := filepath.Join(filepath.Dir(root), "zapret_backup")
-	_ = os.RemoveAll(backupPath)
-	if err := os.MkdirAll(backupPath, 0o755); err != nil {
-		return info, fmt.Errorf("создание резервной копии %s: %w", backupPath, err)
-	}
-
-	var selfExeName string
-	if exe, err := os.Executable(); err == nil {
-		if strings.EqualFold(filepath.Clean(filepath.Dir(exe)), filepath.Clean(root)) {
-			selfExeName = strings.ToLower(filepath.Base(exe))
-		}
-	}
-
-	isProtectedRootFile := func(name string) bool {
-		lower := strings.ToLower(name)
-		if lower == strings.ToLower(zapretVersionFileName) || strings.HasSuffix(lower, ".ps1") {
-			return true
-		}
-		return selfExeName != "" && lower == selfExeName
-	}
-
-	currentItems, err := os.ReadDir(root)
-	if err != nil {
-		return info, fmt.Errorf("чтение папки Zapret: %w", err)
-	}
-
-	for _, item := range currentItems {
-		if isProtectedRootFile(item.Name()) {
-			continue
-		}
-		src := filepath.Join(root, item.Name())
-		dst := filepath.Join(backupPath, item.Name())
-		if err := copyPathRecursive(src, dst); err != nil {
-			return info, fmt.Errorf("резервное копирование %s: %w", item.Name(), err)
-		}
-		if err := os.RemoveAll(src); err != nil {
-			return info, fmt.Errorf("очистка старого файла %s: %w", item.Name(), err)
-		}
-	}
-
-	rollbackFromBackup := func() {
-		if items, err := os.ReadDir(root); err == nil {
-			for _, it := range items {
-				if !isProtectedRootFile(it.Name()) {
-					_ = os.RemoveAll(filepath.Join(root, it.Name()))
-				}
-			}
-		}
-		if bItems, err := os.ReadDir(backupPath); err == nil {
-			for _, it := range bItems {
-				src := filepath.Join(backupPath, it.Name())
-				dst := filepath.Join(root, it.Name())
-				if err := os.Rename(src, dst); err != nil {
-					_ = copyPathRecursive(src, dst)
-				}
-			}
-		}
-	}
-
-	newItems, err := os.ReadDir(sourcePath)
-	if err != nil {
-		rollbackFromBackup()
-		return info, fmt.Errorf("чтение распакованного архива: %w", err)
-	}
-
-	for _, item := range newItems {
-		if isProtectedRootFile(item.Name()) {
-			continue
-		}
-		src := filepath.Join(sourcePath, item.Name())
-		dst := filepath.Join(root, item.Name())
-		if err := copyPathRecursive(src, dst); err != nil {
-			rollbackFromBackup()
-			return info, fmt.Errorf("установка %s: %w (выполнен откат)", item.Name(), err)
-		}
-	}
-
-	for _, relPreserved := range []string{
-		filepath.Join("lists", "list-general-user.txt"),
-		filepath.Join("lists", "list-exclude-user.txt"),
-		filepath.Join("lists", "ipset-exclude-user.txt"),
-		filepath.Join("utils", "game_filter.enabled"),
-	} {
-		bakFile := filepath.Join(backupPath, relPreserved)
-		dstFile := filepath.Join(root, relPreserved)
-		if fileExists(bakFile) && !fileExists(dstFile) {
-			_ = copyPathRecursive(bakFile, dstFile)
-		}
-	}
-
-	if !fileExists(filepath.Join(root, zapretRequiredBat)) {
-		rollbackFromBackup()
-		return info, fmt.Errorf("после установки не найден %s (выполнен откат)", zapretRequiredBat)
-	}
-
-	verFile := filepath.Join(root, zapretVersionFileName)
-	if err := os.WriteFile(verFile, []byte(latestVersion+"\r\n"), 0o644); err != nil {
-		return info, fmt.Errorf("запись %s: %w", zapretVersionFileName, err)
-	}
-
-	if logf != nil {
-		logf("INFO", fmt.Sprintf("[Zapret] Обновление успешно установлено: %s", latestVersion))
-	}
-
-	updated := DiscoverZapret(customDir, preferredStrategy)
-	updated.LatestVersion = latestVersion
-	updated.UpdateAvailable = false
 	return updated, nil
 }
 
-func downloadZapretArchive(url, destPath string) error {
-	client := &http.Client{Timeout: 5 * time.Minute}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+func extractZapretZip(zipPath, destDir string) error {
+	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "Zapret-Updater")
+	defer zr.Close()
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+	var fileEntries []*zip.File
+	for _, f := range zr.File {
+		name := strings.Trim(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+		if name == "" || f.FileInfo().IsDir() {
+			continue
+		}
+		fileEntries = append(fileEntries, f)
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d при скачивании архива", resp.StatusCode)
+	commonPrefix := ""
+	if len(fileEntries) > 0 {
+		firstParts := strings.Split(strings.ReplaceAll(fileEntries[0].Name, "\\", "/"), "/")
+		if len(firstParts) > 1 {
+			cand := firstParts[0] + "/"
+			allMatch := true
+			for _, f := range fileEntries {
+				norm := strings.ReplaceAll(f.Name, "\\", "/")
+				if !strings.HasPrefix(norm, cand) {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch {
+				commonPrefix = cand
+			}
+		}
 	}
-
-	out, err := os.Create(destPath)
-	if err != nil {
-		return err
-	}
-	written, copyErr := io.Copy(out, resp.Body)
-	closeErr := out.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if resp.ContentLength > 0 && written != resp.ContentLength {
-		return fmt.Errorf("скачан не весь архив (%d из %d байт)", written, resp.ContentLength)
-	}
-	return nil
-}
-
-func fileSHA256Hex(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return strings.ToLower(hex.EncodeToString(h.Sum(nil))), nil
-}
-
-func extractZipArchive(zipPath, destDir string) error {
-	r, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
 
 	cleanDest := filepath.Clean(destDir)
-	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
-		return err
-	}
-
-	for _, f := range r.File {
-		target := filepath.Join(cleanDest, f.Name)
-		if !strings.HasPrefix(filepath.Clean(target), cleanDest+string(filepath.Separator)) && filepath.Clean(target) != cleanDest {
-			return fmt.Errorf("небезопасный путь в архиве: %s", f.Name)
+	for _, f := range zr.File {
+		norm := strings.ReplaceAll(f.Name, "\\", "/")
+		if commonPrefix != "" {
+			norm = strings.TrimPrefix(norm, commonPrefix)
+		}
+		norm = strings.Trim(norm, "/")
+		if norm == "" {
+			continue
+		}
+		relPath := filepath.FromSlash(norm)
+		targetPath := filepath.Join(cleanDest, relPath)
+		if !strings.HasPrefix(filepath.Clean(targetPath), cleanDest+string(filepath.Separator)) {
+			continue
 		}
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := os.MkdirAll(targetPath, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		// Never overwrite existing .ps1 scripts in root
+		if filepath.Dir(targetPath) == cleanDest && strings.HasSuffix(strings.ToLower(filepath.Base(targetPath)), ".ps1") {
+			if fileExists(targetPath) {
+				continue
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 			return err
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
+		out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
 			rc.Close()
 			return err
 		}
 		_, copyErr := io.Copy(out, rc)
+		out.Close()
 		rc.Close()
-		closeErr := out.Close()
 		if copyErr != nil {
 			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
 		}
 	}
 	return nil
 }
 
 func copyPathRecursive(src, dst string) error {
-	info, err := os.Stat(src)
+	st, err := os.Stat(src)
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		if err := os.MkdirAll(dst, 0o755); err != nil {
+	if !st.IsDir() {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(src)
+		in, err := os.Open(src)
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
-			if err := copyPathRecursive(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
-				return err
-			}
+		defer in.Close()
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, st.Mode())
+		if err != nil {
+			return err
 		}
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		defer out.Close()
+		_, err = io.Copy(out, in)
 		return err
 	}
-	in, err := os.Open(src)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
-	if err != nil {
-		return err
+	for _, e := range entries {
+		if err := copyPathRecursive(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			return err
+		}
 	}
-	_, copyErr := io.Copy(out, in)
-	closeErr := out.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	return closeErr
+	return nil
 }

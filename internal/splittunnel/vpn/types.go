@@ -120,6 +120,9 @@ func ClassifyVirtualAdapter(name, description string) (isVirtual bool, isCompeti
 		"outline",
 		"sing-box",
 		"clash",
+		"mihomo",
+		"flclash",
+		"meta",
 		"nekoray",
 		"v2ray",
 		"zerotier",
@@ -233,6 +236,12 @@ func SelectTopology(ifaces []InterfaceInfo, tunnelNameHint string) NetworkTopolo
 		isVirt, _ := ClassifyVirtualAdapter(iface.Name, iface.Description)
 		if iface.IsVirtual || isVirt {
 			continue
+		}
+		if iface.IPv4.IsValid() {
+			b := iface.IPv4.As4()
+			if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
+				continue
+			}
 		}
 		if !iface.IPv4.IsValid() && !iface.IPv6.IsValid() {
 			continue
