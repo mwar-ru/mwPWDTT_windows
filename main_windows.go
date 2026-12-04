@@ -40,17 +40,80 @@ var (
 	trayExited   = make(chan struct{})
 	trayStopOnce sync.Once
 	trayExitOnce sync.Once
+
+	domReady     atomic.Bool
+	domReadyCh   = make(chan struct{})
+	domReadyOnce sync.Once
+	showWinReqCh = make(chan string, 1)
 )
 
-func showMainWindow(ctx context.Context) {
+func markDomReady() {
+	domReady.Store(true)
+	domReadyOnce.Do(func() { close(domReadyCh) })
+}
+
+func waitDomReadyOrTimeout(maxWait time.Duration) {
+	if domReady.Load() {
+		return
+	}
+	select {
+	case <-domReadyCh:
+	case <-time.After(maxWait):
+	}
+}
+
+func showMainWindowNow(ctx context.Context, navigateTo string) {
+	waitDomReadyOrTimeout(1500 * time.Millisecond)
 	wailsruntime.WindowUnminimise(ctx)
 	wailsruntime.WindowShow(ctx)
 	wailsruntime.WindowSetAlwaysOnTop(ctx, true)
 	wailsruntime.WindowSetAlwaysOnTop(ctx, false)
 	bringMainWindowToFront("mwPWDTT_windows")
+	if navigateTo != "" {
+		wailsruntime.EventsEmit(ctx, "tray:navigate", navigateTo)
+	}
+}
+
+// requestShowMainWindow queues a non-blocking window restore request so that
+// systray's Win32 message thread never blocks or freezes if clicked right at startup.
+func requestShowMainWindow(navigateTo string) {
+	select {
+	case showWinReqCh <- navigateTo:
+	default:
+		if navigateTo != "" {
+			go func() {
+				select {
+				case showWinReqCh <- navigateTo:
+				case <-time.After(300 * time.Millisecond):
+				}
+			}()
+		}
+	}
+}
+
+func startShowWindowWorker(ctx context.Context) {
+	go func() {
+		for {
+			select {
+			case <-trayStop:
+				return
+			case nav := <-showWinReqCh:
+				showMainWindowNow(ctx, nav)
+			}
+		}
+	}()
+}
+
+func emitTrayEventAsync(ctx context.Context, eventName string) {
+	go func() {
+		waitDomReadyOrTimeout(1500 * time.Millisecond)
+		wailsruntime.EventsEmit(ctx, eventName)
+	}()
 }
 
 func startTray(ctx context.Context) {
+	startShowWindowWorker(ctx)
+
 	go systray.Run(func() {
 		if trayStopping.Load() {
 			systray.Quit()
@@ -62,48 +125,53 @@ func startTray(ctx context.Context) {
 		currentIconVariant := backend.TrayIconIdle
 		systray.SetIcon(trayIcons[currentIconVariant])
 		systray.SetTooltip("mwPWDTT_windows")
-		// Левый клик / двойной клик — просто разворачиваем окно в текущем состоянии
-		systray.SetOnClick(func(systray.IMenu) { showMainWindow(ctx) })
-		systray.SetOnDClick(func(systray.IMenu) { showMainWindow(ctx) })
+
+		// Левый клик / двойной клик — асинхронно разворачиваем окно без блокировки потока трея
+		systray.SetOnClick(func(systray.IMenu) { requestShowMainWindow("") })
+		systray.SetOnDClick(func(systray.IMenu) { requestShowMainWindow("") })
 
 		mShow := systray.AddMenuItem("Открыть mwPWDTT_windows", "Развернуть окно приложения")
-		mShow.Click(func() { showMainWindow(ctx) })
+		mShow.Click(func() { requestShowMainWindow("") })
 
 		systray.AddSeparator()
 
 		mToggleConn := systray.AddMenuItem("Подключить", "Подключить или отключить туннель")
 		mToggleConn.Click(func() {
-			wailsruntime.EventsEmit(ctx, "tray:toggle_connect")
+			emitTrayEventAsync(ctx, "tray:toggle_connect")
 		})
 
 		mProxyMode := systray.AddMenuItemCheckbox("Прокси mihomo (SOCKS5)", "Переключить режим SOCKS5-прокси для mihomo", false)
 		mProxyMode.Click(func() {
-			wailsruntime.EventsEmit(ctx, "tray:toggle_proxy")
+			emitTrayEventAsync(ctx, "tray:toggle_proxy")
 		})
 
 		mSplitMode := systray.AddMenuItemCheckbox("Split Tunneling", "Включить или выключить раздельное туннелирование", false)
 		mSplitMode.Click(func() {
-			wailsruntime.EventsEmit(ctx, "tray:toggle_split")
+			emitTrayEventAsync(ctx, "tray:toggle_split")
 		})
 
 		systray.AddSeparator()
 
 		mForkSettings := systray.AddMenuItem("Настройки mwPWDTT", "Открыть настройки mwPWDTT_windows")
 		mForkSettings.Click(func() {
-			showMainWindow(ctx)
-			wailsruntime.EventsEmit(ctx, "tray:navigate", "/mw-settings")
+			requestShowMainWindow("/mw-settings")
 		})
 
 		mOpenSplit := systray.AddMenuItem("Открыть Split Tunneling", "Перейти в раздел Split Tunneling")
 		mOpenSplit.Click(func() {
-			showMainWindow(ctx)
-			wailsruntime.EventsEmit(ctx, "tray:navigate", "/split-tunnel")
+			requestShowMainWindow("/split-tunnel")
 		})
 
 		systray.AddSeparator()
 
 		mExit := systray.AddMenuItem("Выход", "Закрыть mwPWDTT_windows")
-		mExit.Click(func() { wailsruntime.Quit(ctx) })
+		mExit.Click(func() {
+			go wailsruntime.Quit(ctx)
+		})
+
+		// Важно: помечаем трей готовым ДО регистрации SetTrayStateHandler,
+		// чтобы начальное состояние из config.json применилось мгновенно при старте.
+		trayReady.Store(true)
 
 		backend.SetTrayStateHandler(func(st backend.TrayState) {
 			if !trayReady.Load() {
@@ -186,19 +254,19 @@ func startTray(ctx context.Context) {
 			}
 		})
 
-		trayReady.Store(true)
 		go hideMinimisedWindow(ctx)
 	}, func() {
 		trayReady.Store(false)
 		backend.SetTrayStateHandler(nil)
 		trayExitOnce.Do(func() { close(trayExited) })
 		if !trayStopping.Load() {
-			showMainWindow(ctx)
+			requestShowMainWindow("")
 		}
 	})
 }
 
 func hideMinimisedWindow(ctx context.Context) {
+	waitDomReadyOrTimeout(2000 * time.Millisecond)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -206,7 +274,7 @@ func hideMinimisedWindow(ctx context.Context) {
 		case <-trayStop:
 			return
 		case <-ticker.C:
-			if trayReady.Load() && wailsruntime.WindowIsMinimised(ctx) {
+			if trayReady.Load() && domReady.Load() && wailsruntime.WindowIsMinimised(ctx) {
 				wailsruntime.WindowHide(ctx)
 			}
 		}
@@ -250,9 +318,12 @@ func main() {
 			startTray(ctx)
 			go func() {
 				for range secondInstanceLaunch {
-					showMainWindow(ctx)
+					requestShowMainWindow("")
 				}
 			}()
+		},
+		OnDomReady: func(ctx context.Context) {
+			markDomReady()
 		},
 		OnShutdown: func(ctx context.Context) {
 			stopTray()

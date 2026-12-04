@@ -4,10 +4,45 @@ import "sync"
 
 var (
 	trayStateMu       sync.Mutex
+	trayHandlerExecMu sync.Mutex
 	trayStateHandler  func(TrayState)
 	lastTrayState     *TrayState
 	proxyClientActive bool
 )
+
+func dispatchTrayState(fn func(TrayState), st TrayState) {
+	if fn == nil {
+		return
+	}
+	trayHandlerExecMu.Lock()
+	defer trayHandlerExecMu.Unlock()
+	fn(st)
+}
+
+// InitTrayStateFromSettings seeds the initial tray state from persisted config.json
+// before WebView2 finishes loading, so the tray icon and menu show the right status ring immediately.
+func InitTrayStateFromSettings(s AppSettings) {
+	trayStateMu.Lock()
+	if lastTrayState != nil {
+		trayStateMu.Unlock()
+		return
+	}
+	port := s.ProxyPort
+	if port <= 0 {
+		port = DefaultProxyPort
+	}
+	initSt := TrayState{
+		TunnelState:       "idle",
+		ProxyMode:         s.ProxyMode,
+		ProxyPort:         port,
+		ProxyClientActive: proxyClientActive,
+	}
+	lastTrayState = &initSt
+	fn := trayStateHandler
+	trayStateMu.Unlock()
+
+	dispatchTrayState(fn, initSt)
+}
 
 // SetTrayStateHandler registers a callback (used by main_windows.go) that updates
 // the native system tray menu whenever connection or routing mode state changes.
@@ -23,7 +58,7 @@ func SetTrayStateHandler(fn func(TrayState)) {
 	trayStateMu.Unlock()
 
 	if fn != nil && pending != nil {
-		fn(*pending)
+		dispatchTrayState(fn, *pending)
 	}
 }
 
@@ -36,9 +71,7 @@ func (a *App) UpdateTrayState(st TrayState) {
 	fn := trayStateHandler
 	trayStateMu.Unlock()
 
-	if fn != nil {
-		fn(st)
-	}
+	dispatchTrayState(fn, st)
 }
 
 // SetProxyClientActive updates whether an external SOCKS5 client (e.g. mihomo) is
@@ -60,7 +93,7 @@ func SetProxyClientActive(active bool) {
 	trayStateMu.Unlock()
 
 	if fn != nil && pending != nil {
-		fn(*pending)
+		dispatchTrayState(fn, *pending)
 	}
 }
 

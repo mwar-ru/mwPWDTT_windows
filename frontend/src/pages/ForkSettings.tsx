@@ -504,12 +504,15 @@ export default function ForkSettings() {
     setCheckingUpdate(true);
     try {
       const info = await CheckUpdate();
+      const errMsg = (info as { error?: string })?.error;
       if (info.available) {
         window.dispatchEvent(
           new CustomEvent('mwpwdtt:show-update', {
             detail: { version: info.version, body: info.body, url: info.url },
           }),
         );
+      } else if (errMsg) {
+        toastStore.show(`Ошибка проверки обновлений: ${errMsg}`, 4500);
       } else {
         toastStore.show(`Установлена актуальная версия (v${version})`, 3500);
       }

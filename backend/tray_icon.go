@@ -96,6 +96,21 @@ var trayVariantStyles = map[TrayIconVariant]trayBadgeStyle{
 	},
 }
 
+func toNRGBA(src image.Image) *image.NRGBA {
+	if n, ok := src.(*image.NRGBA); ok && n.Rect.Min.X == 0 && n.Rect.Min.Y == 0 {
+		return n
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	nrgba := image.NewNRGBA(image.Rect(0, 0, sw, sh))
+	for y := 0; y < sh; y++ {
+		for x := 0; x < sw; x++ {
+			nrgba.Set(x, y, src.At(sb.Min.X+x, sb.Min.Y+y))
+		}
+	}
+	return nrgba
+}
+
 // BuildTrayIcons pre-generates cached Windows .ico byte slices for every status variant.
 // Falls back cleanly to fallbackICO if basePNG cannot be decoded.
 func BuildTrayIcons(basePNG, fallbackICO []byte) map[TrayIconVariant][]byte {
@@ -110,8 +125,11 @@ func BuildTrayIcons(basePNG, fallbackICO []byte) map[TrayIconVariant][]byte {
 		return out
 	}
 
+	nrgbaSrc := toNRGBA(src)
+	scaledCache := make(map[int]*image.NRGBA, 4)
+
 	for v, style := range trayVariantStyles {
-		ico, err := renderStatusICO(src, style)
+		ico, err := renderStatusICOCached(nrgbaSrc, style, scaledCache)
 		if err != nil || len(ico) == 0 {
 			out[v] = fallbackICO
 		} else {
@@ -122,10 +140,14 @@ func BuildTrayIcons(basePNG, fallbackICO []byte) map[TrayIconVariant][]byte {
 }
 
 func renderStatusICO(src image.Image, style trayBadgeStyle) ([]byte, error) {
+	return renderStatusICOCached(toNRGBA(src), style, make(map[int]*image.NRGBA, 2))
+}
+
+func renderStatusICOCached(src *image.NRGBA, style trayBadgeStyle, scaledCache map[int]*image.NRGBA) ([]byte, error) {
 	sizes := []int{32, 64}
 	pngs := make([][]byte, 0, len(sizes))
 	for _, sz := range sizes {
-		img := renderStatusFrame(src, sz, style)
+		img := renderStatusFrameCached(src, sz, style, scaledCache)
 		var buf bytes.Buffer
 		if err := png.Encode(&buf, img); err != nil {
 			return nil, err
@@ -136,6 +158,10 @@ func renderStatusICO(src image.Image, style trayBadgeStyle) ([]byte, error) {
 }
 
 func renderStatusFrame(src image.Image, size int, style trayBadgeStyle) *image.NRGBA {
+	return renderStatusFrameCached(toNRGBA(src), size, style, nil)
+}
+
+func renderStatusFrameCached(src *image.NRGBA, size int, style trayBadgeStyle, scaledCache map[int]*image.NRGBA) *image.NRGBA {
 	dst := image.NewNRGBA(image.Rect(0, 0, size, size))
 	fSize := float64(size)
 	ringPx := math.Max(2.0, fSize*style.ringWidth)
@@ -146,8 +172,17 @@ func renderStatusFrame(src image.Image, size int, style trayBadgeStyle) *image.N
 		inset = 0
 	}
 
-	// 1. Draw scaled base app icon inside the ring with bilinear filtering
-	scaled := scaleBilinearNRGBA(src, inner, inner)
+	// 1. Draw scaled base app icon inside the ring with bilinear filtering (cached per inner size)
+	var scaled *image.NRGBA
+	if scaledCache != nil {
+		scaled = scaledCache[inner]
+	}
+	if scaled == nil {
+		scaled = scaleBilinearFromNRGBA(src, inner, inner)
+		if scaledCache != nil {
+			scaledCache[inner] = scaled
+		}
+	}
 	for y := 0; y < inner; y++ {
 		for x := 0; x < inner; x++ {
 			dst.SetNRGBA(inset+x, inset+y, scaled.NRGBAAt(x, y))
@@ -256,18 +291,15 @@ func blendOver(dst *image.NRGBA, x, y int, src color.NRGBA) {
 }
 
 func scaleBilinearNRGBA(src image.Image, w, h int) *image.NRGBA {
-	sb := src.Bounds()
+	return scaleBilinearFromNRGBA(toNRGBA(src), w, h)
+}
+
+func scaleBilinearFromNRGBA(nrgba *image.NRGBA, w, h int) *image.NRGBA {
+	sb := nrgba.Bounds()
 	sw, sh := sb.Dx(), sb.Dy()
 	out := image.NewNRGBA(image.Rect(0, 0, w, h))
 	if sw <= 0 || sh <= 0 || w <= 0 || h <= 0 {
 		return out
-	}
-
-	nrgba := image.NewNRGBA(image.Rect(0, 0, sw, sh))
-	for y := 0; y < sh; y++ {
-		for x := 0; x < sw; x++ {
-			nrgba.Set(x, y, src.At(sb.Min.X+x, sb.Min.Y+y))
-		}
 	}
 
 	for y := 0; y < h; y++ {

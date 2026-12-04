@@ -1,17 +1,23 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const githubLatestReleaseURL = "https://api.github.com/repos/mwar-ru/mwPWDTT_windows/releases/latest"
+var (
+	githubLatestReleaseURL     = "https://api.github.com/repos/mwar-ru/mwPWDTT_windows/releases/latest"
+	githubWebLatestRedirectURL = "https://github.com/mwar-ru/mwPWDTT_windows/releases/latest"
+	githubRawReleaseNotesFmt   = "https://raw.githubusercontent.com/mwar-ru/mwPWDTT_windows/%s/RELEASE_NOTES.md"
+)
 
 type UpdateInfo struct {
 	Available    bool   `json:"available"`
@@ -20,11 +26,47 @@ type UpdateInfo struct {
 	Body         string `json:"body"`
 	ChecksumsURL string `json:"checksumsUrl"`
 	AssetName    string `json:"assetName"`
+	Error        string `json:"error,omitempty"`
 }
 
-func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
-	client := &http.Client{Timeout: 8 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, githubLatestReleaseURL, nil)
+func newResilientHTTPClient(timeout time.Duration, usePhysicalNIC bool, followRedirects bool) *http.Client {
+	tr := &http.Transport{
+		Proxy:             http.ProxyFromEnvironment,
+		DisableKeepAlives: true,
+	}
+	if usePhysicalNIC {
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			return dialDirectPhysical(dCtx, network, addr)
+		}
+	}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	if !followRedirects {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return client
+}
+
+type githubReleasePayload struct {
+	TagName string `json:"tag_name"`
+	HTMLURL string `json:"html_url"`
+	Body    string `json:"body"`
+	Assets  []struct {
+		BrowserDownloadURL string `json:"browser_download_url"`
+		Name               string `json:"name"`
+	} `json:"assets"`
+}
+
+func fetchReleaseViaAPI(apiURL string, usePhysical bool) (*githubReleasePayload, error) {
+	client := newResilientHTTPClient(8*time.Second, usePhysical, true)
+	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -46,24 +88,124 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 
-	var release struct {
-		TagName string `json:"tag_name"`
-		HTMLURL string `json:"html_url"`
-		Body    string `json:"body"`
-		Assets  []struct {
-			BrowserDownloadURL string `json:"browser_download_url"`
-			Name               string `json:"name"`
-		} `json:"assets"`
-	}
+	var release githubReleasePayload
 	if err := json.Unmarshal(body, &release); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
+	}
+	if strings.TrimSpace(release.TagName) == "" {
+		return nil, fmt.Errorf("empty release tag_name")
+	}
+	return &release, nil
+}
+
+// fetchReleaseViaWebRedirect resolves the latest release tag via github.com/.../releases/latest
+// 302 redirect, avoiding the 60 req/hr unauthenticated rate limit on api.github.com.
+func fetchReleaseViaWebRedirect(webLatestURL string, usePhysical bool) (*githubReleasePayload, error) {
+	client := newResilientHTTPClient(8*time.Second, usePhysical, false)
+	req, err := http.NewRequest(http.MethodGet, webLatestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "mwPWDTT_windows")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("web redirect error: %w", err)
+	}
+	_ = resp.Body.Close()
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" && resp.Request != nil && resp.Request.URL != nil {
+		loc = resp.Request.URL.String()
+	}
+	const marker = "/releases/tag/"
+	idx := strings.Index(loc, marker)
+	if idx < 0 {
+		return nil, fmt.Errorf("no release tag in redirect location (status %d)", resp.StatusCode)
+	}
+	tag := strings.TrimSpace(loc[idx+len(marker):])
+	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+		tag = tag[:q]
+	}
+	if tag == "" {
+		return nil, fmt.Errorf("empty tag in redirect location")
+	}
+
+	zipName := fmt.Sprintf("mwPWDTT_windows-amd64-%s.zip", tag)
+	dlBase := fmt.Sprintf("https://github.com/mwar-ru/mwPWDTT_windows/releases/download/%s", tag)
+	htmlURL := fmt.Sprintf("https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/%s", tag)
+
+	var notesBody string
+	notesClient := newResilientHTTPClient(5*time.Second, usePhysical, true)
+	notesReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf(githubRawReleaseNotesFmt, tag), nil)
+	if err == nil {
+		notesReq.Header.Set("User-Agent", "mwPWDTT_windows")
+		if nResp, nErr := notesClient.Do(notesReq); nErr == nil {
+			if nResp.StatusCode == http.StatusOK {
+				if raw, rErr := io.ReadAll(io.LimitReader(nResp.Body, 64*1024)); rErr == nil {
+					notesBody = strings.TrimSpace(string(raw))
+				}
+			}
+			_ = nResp.Body.Close()
+		}
+	}
+
+	rel := &githubReleasePayload{
+		TagName: tag,
+		HTMLURL: htmlURL,
+		Body:    notesBody,
+	}
+	rel.Assets = append(rel.Assets,
+		struct {
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Name               string `json:"name"`
+		}{
+			Name:               zipName,
+			BrowserDownloadURL: dlBase + "/" + zipName,
+		},
+		struct {
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Name               string `json:"name"`
+		}{
+			Name:               "SHA256SUMS.txt",
+			BrowserDownloadURL: dlBase + "/SHA256SUMS.txt",
+		},
+	)
+	return rel, nil
+}
+
+func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
+	var release *githubReleasePayload
+	var lastErr error
+
+	for _, phys := range []bool{false, true} {
+		rel, err := fetchReleaseViaAPI(githubLatestReleaseURL, phys)
+		if err == nil {
+			release = rel
+			break
+		}
+		lastErr = err
+	}
+
+	if release == nil {
+		for _, phys := range []bool{false, true} {
+			rel, err := fetchReleaseViaWebRedirect(githubWebLatestRedirectURL, phys)
+			if err == nil {
+				release = rel
+				break
+			}
+		}
+	}
+
+	if release == nil {
+		return nil, lastErr
 	}
 
 	latest := strings.TrimPrefix(strings.TrimSpace(release.TagName), "v")
 	current := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
 	log.Printf("[UPDATE] Release: %s, Current: %s, isNewer: %v", latest, current, isNewer(latest, current))
 	if !isNewer(latest, current) {
-		return &UpdateInfo{Available: false}, nil
+		return &UpdateInfo{Available: false, Version: current}, nil
 	}
 
 	var downloadURL, checksumsURL, assetName string

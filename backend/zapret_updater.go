@@ -92,8 +92,8 @@ func readInstalledZapretVersion(dir string) string {
 	return ""
 }
 
-func fetchZapretReleaseByURL(apiURL string) (zapretGitHubRelease, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
+func fetchZapretReleaseByURL(apiURL string, usePhysical bool) (zapretGitHubRelease, error) {
+	client := newResilientHTTPClient(15*time.Second, usePhysical, true)
 	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 	if err != nil {
 		return zapretGitHubRelease{}, err
@@ -118,8 +118,66 @@ func fetchZapretReleaseByURL(apiURL string) (zapretGitHubRelease, error) {
 	return rel, nil
 }
 
+func buildZapretSyntheticRelease(tag string) zapretGitHubRelease {
+	clean := normalizeZapretVersion(tag)
+	assetName := fmt.Sprintf("zapret-discord-youtube-%s.zip", clean)
+	return zapretGitHubRelease{
+		TagName: tag,
+		Assets: []zapretGitHubAsset{
+			{
+				Name:               assetName,
+				BrowserDownloadURL: fmt.Sprintf("https://github.com/Flowseal/zapret-discord-youtube/releases/download/%s/%s", tag, assetName),
+			},
+		},
+	}
+}
+
+func fetchZapretLatestViaWebRedirect(usePhysical bool) (zapretGitHubRelease, error) {
+	client := newResilientHTTPClient(10*time.Second, usePhysical, false)
+	req, err := http.NewRequest(http.MethodGet, "https://github.com/Flowseal/zapret-discord-youtube/releases/latest", nil)
+	if err != nil {
+		return zapretGitHubRelease{}, err
+	}
+	req.Header.Set("User-Agent", "mwPWDTT-ZapretUpdater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return zapretGitHubRelease{}, err
+	}
+	_ = resp.Body.Close()
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	const marker = "/releases/tag/"
+	idx := strings.Index(loc, marker)
+	if idx < 0 {
+		return zapretGitHubRelease{}, fmt.Errorf("не удалось определить последний релиз Zapret (HTTP %d)", resp.StatusCode)
+	}
+	tag := strings.TrimSpace(loc[idx+len(marker):])
+	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+		tag = tag[:q]
+	}
+	if normalizeZapretVersion(tag) == "" {
+		return zapretGitHubRelease{}, fmt.Errorf("пустой тег релиза Zapret")
+	}
+	return buildZapretSyntheticRelease(tag), nil
+}
+
 func fetchLatestZapretRelease() (zapretGitHubRelease, error) {
-	return fetchZapretReleaseByURL(zapretReleaseAPIURL)
+	var lastErr error
+	for _, phys := range []bool{false, true} {
+		rel, err := fetchZapretReleaseByURL(zapretReleaseAPIURL, phys)
+		if err == nil && normalizeZapretVersion(rel.TagName) != "" {
+			return rel, nil
+		}
+		lastErr = err
+	}
+	if zapretReleaseAPIURL == zapretLatestReleaseAPI {
+		for _, phys := range []bool{false, true} {
+			if rel, err := fetchZapretLatestViaWebRedirect(phys); err == nil {
+				return rel, nil
+			}
+		}
+	}
+	return zapretGitHubRelease{}, lastErr
 }
 
 func fetchTargetZapretRelease(targetVersion string) (zapretGitHubRelease, error) {
@@ -129,12 +187,14 @@ func fetchTargetZapretRelease(targetVersion string) (zapretGitHubRelease, error)
 	}
 
 	for _, tag := range []string{clean, "v" + clean} {
-		rel, err := fetchZapretReleaseByURL(fmt.Sprintf(zapretTagReleaseAPIFmt, tag))
-		if err == nil && normalizeZapretVersion(rel.TagName) != "" {
-			return rel, nil
+		for _, phys := range []bool{false, true} {
+			rel, err := fetchZapretReleaseByURL(fmt.Sprintf(zapretTagReleaseAPIFmt, tag), phys)
+			if err == nil && normalizeZapretVersion(rel.TagName) != "" {
+				return rel, nil
+			}
 		}
 	}
-	return zapretGitHubRelease{}, fmt.Errorf("релиз Zapret версии %s не найден на GitHub", clean)
+	return buildZapretSyntheticRelease(clean), nil
 }
 
 // CheckZapretUpdate queries GitHub for the latest Flowseal/zapret-discord-youtube release

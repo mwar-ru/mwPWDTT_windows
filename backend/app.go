@@ -7,7 +7,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.18"
+const Version = "1.6.0-st.19"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -34,10 +34,20 @@ func (a *App) Startup(ctx context.Context) {
 	a.ensureZapretTesterInit()
 
 	settings := a.store.LoadSettings()
+	InitTrayStateFromSettings(settings)
 	a.bridge = NewBridge(ctx, a.store, a.onBridgeEvent)
 
+	if settings.ProxyMode {
+		go func(port int) {
+			_ = wg.SyncProxyStandby(true, port)
+		}(settings.ProxyPort)
+	}
+
 	if settings.AutoStart {
-		a.SetAutoStart(true)
+		// Run schtasks registration asynchronously so it never blocks window/tray startup
+		go func() {
+			_ = setAutoStart(true)
+		}()
 	}
 
 	// Уборка маршрутов, оставшихся от краша прошлого запуска
@@ -254,7 +264,7 @@ func (a *App) PickZapretDirDialog() (string, error) {
 func (a *App) CheckUpdate() *UpdateInfo {
 	info, err := CheckUpdate(Version)
 	if err != nil {
-		return &UpdateInfo{Available: false}
+		return &UpdateInfo{Available: false, Error: err.Error()}
 	}
 	return info
 }
