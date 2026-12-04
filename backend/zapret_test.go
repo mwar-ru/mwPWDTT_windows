@@ -340,3 +340,38 @@ func TestZapretTesterTargetsAndSummaries(t *testing.T) {
 		t.Fatalf("expected general (ALT11).bat to be marked Best, got %+v", m)
 	}
 }
+
+func TestSortZapretStrategiesNaturalAlphabetical(t *testing.T) {
+	input := []string{
+		"general (SIMPLE FAKE ALT2).bat",
+		"general (ALT10).bat",
+		"general (FAKE TLS AUTO ALT).bat",
+		"general (ALT2).bat",
+		"general (SIMPLE FAKE).bat",
+		"general.bat",
+		"general (ALT).bat",
+		"general (FAKE TLS AUTO).bat",
+		"general (ALT13).bat",
+		"general (SIMPLE FAKE ALT).bat",
+		"general (FAKE TLS AUTO ALT2).bat",
+	}
+	sortZapretStrategies(input)
+	want := []string{
+		"general.bat",
+		"general (ALT).bat",
+		"general (ALT2).bat",
+		"general (ALT10).bat",
+		"general (ALT13).bat",
+		"general (FAKE TLS AUTO).bat",
+		"general (FAKE TLS AUTO ALT).bat",
+		"general (FAKE TLS AUTO ALT2).bat",
+		"general (SIMPLE FAKE).bat",
+		"general (SIMPLE FAKE ALT).bat",
+		"general (SIMPLE FAKE ALT2).bat",
+	}
+	for i := range want {
+		if input[i] != want[i] {
+			t.Fatalf("at index %d: got %q, want %q (full=%v)", i, input[i], want[i], input)
+		}
+	}
+}

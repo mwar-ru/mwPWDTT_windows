@@ -7,7 +7,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.19"
+const Version = "1.6.0-st.20"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -209,6 +209,11 @@ func (a *App) OpenZapretReleasesPage() {
 func (a *App) GetZapretTestSummaries() map[string]ZapretStrategySummary {
 	a.ensureZapretTesterInit()
 	return zapretTester.getSummaries()
+}
+
+func (a *App) GetZapretTestReports() map[string]ZapretStrategyTestReport {
+	a.ensureZapretTesterInit()
+	return zapretTester.getReports()
 }
 
 func (a *App) TestZapretStrategy(strategy string) (ZapretStrategyTestReport, error) {

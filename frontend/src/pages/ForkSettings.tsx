@@ -17,6 +17,8 @@ import {
   IconPlayerPlay,
   IconPlayerStop,
   IconTrophy,
+  IconChevronLeft,
+  IconChevronRight,
 } from '@tabler/icons-react';
 import appIcon from '../assets/app-icon.png';
 import { settingsStore } from '../lib/store';
@@ -27,7 +29,7 @@ import type {
   ZapretStrategyTestReport,
   ZapretTestProgress,
 } from '../lib/types';
-import { formatZapretStrategyLabel } from '../lib/types';
+import { formatZapretStrategyLabel, sortZapretStrategies } from '../lib/types';
 import { CheckUpdate, GetVersion } from '../../wailsjs/go/backend/App';
 import { EventsOn, BrowserOpenURL } from '../../wailsjs/runtime/runtime';
 import { toastStore } from '../lib/stores/toastStore';
@@ -56,6 +58,7 @@ type WailsAppExt = {
   InstallZapretVersion?: (targetVersion: string) => Promise<ZapretInfo>;
   OpenZapretReleasesPage?: () => Promise<void>;
   GetZapretTestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
+  GetZapretTestReports?: () => Promise<Record<string, ZapretStrategyTestReport>>;
   TestZapretStrategy?: (strategy: string) => Promise<ZapretStrategyTestReport>;
   TestAllZapretStrategies?: () => Promise<ZapretStrategyTestReport[]>;
   StopZapretTests?: () => Promise<void>;
@@ -102,6 +105,7 @@ export default function ForkSettings() {
   const [updatingZapret, setUpdatingZapret] = useState(false);
 
   const [testSummaries, setTestSummaries] = useState<Record<string, ZapretStrategySummary>>({});
+  const [testReports, setTestReports] = useState<Record<string, ZapretStrategyTestReport>>({});
   const [testingZapret, setTestingZapret] = useState(false);
   const [testProgress, setTestProgress] = useState<ZapretTestProgress | null>(null);
   const [activeReport, setActiveReport] = useState<ZapretStrategyTestReport | null>(null);
@@ -126,6 +130,20 @@ export default function ForkSettings() {
         if (map) {
           setTestSummaries(map);
           window.dispatchEvent(new Event('mwpwdtt:zapret-summaries-updated'));
+        }
+      }
+      if (ext?.GetZapretTestReports) {
+        const repMap = await ext.GetZapretTestReports();
+        if (repMap && Object.keys(repMap).length > 0) {
+          setTestReports(repMap);
+          setActiveReport(prev => {
+            if (prev && repMap[prev.strategy]) return repMap[prev.strategy];
+            const cur = settingsStore.get().zapretStrategy;
+            if (cur && repMap[cur]) return repMap[cur];
+            const sortedKeys = sortZapretStrategies(Object.keys(repMap));
+            const bestKey = sortedKeys.find(k => repMap[k]?.summary?.best) || sortedKeys[0];
+            return bestKey ? repMap[bestKey] : prev;
+          });
         }
       }
     } catch {
@@ -174,7 +192,9 @@ export default function ForkSettings() {
         setTestProgress(prog);
         setTestingZapret(Boolean(prog?.running));
         if (prog?.lastReport) {
-          setActiveReport(prog.lastReport);
+          const rep = prog.lastReport;
+          setTestReports(prev => ({ ...prev, [rep.strategy]: rep }));
+          setActiveReport(rep);
           void refreshTestSummaries();
         }
       });
@@ -366,6 +386,7 @@ export default function ForkSettings() {
     setTestingZapret(true);
     try {
       const rep = await ext.TestZapretStrategy(strat);
+      setTestReports(prev => ({ ...prev, [rep.strategy]: rep }));
       setActiveReport(rep);
       await refreshTestSummaries();
       toastStore.show(
@@ -391,6 +412,13 @@ export default function ForkSettings() {
     toastStore.show('Запущено тестирование всех стратегий Zapret...', 3500);
     try {
       const reps = await ext.TestAllZapretStrategies();
+      if (reps && reps.length > 0) {
+        setTestReports(prev => {
+          const next = { ...prev };
+          for (const r of reps) next[r.strategy] = r;
+          return next;
+        });
+      }
       await refreshTestSummaries();
       if (reps && reps.length > 0) {
         const best = reps.find(r => r.summary.best) || reps[0];
@@ -538,10 +566,11 @@ export default function ForkSettings() {
     }
   };
 
-  const strategiesList =
+  const strategiesList = sortZapretStrategies(
     zapretInfo?.strategies && zapretInfo.strategies.length > 0
       ? zapretInfo.strategies
-      : ['general (ALT).bat', 'general (ALT2).bat', 'general (ALT3).bat', 'general.bat'];
+      : ['general.bat', 'general (ALT).bat', 'general (ALT2).bat', 'general (ALT3).bat'],
+  );
 
   const currentStrategy =
     settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
@@ -558,6 +587,30 @@ export default function ForkSettings() {
 
   const bestSummary = Object.values(testSummaries).find(s => s.best);
   const currentSummary = testSummaries[currentStrategy];
+
+  const sortedSummaryStrategies = sortZapretStrategies(
+    Array.from(new Set([...strategiesList, ...Object.keys(testSummaries)])).filter(
+      st => (testSummaries[st]?.totalChecks ?? 0) > 0,
+    ),
+  );
+
+  const availableReportStrategies = sortZapretStrategies(
+    Object.keys(testReports).filter(k => (testReports[k]?.targets?.length ?? 0) > 0),
+  );
+  const currentReportIndex = activeReport
+    ? availableReportStrategies.indexOf(activeReport.strategy)
+    : -1;
+
+  const handleStepReport = (delta: number) => {
+    if (availableReportStrategies.length <= 1) return;
+    const baseIdx = currentReportIndex >= 0 ? currentReportIndex : 0;
+    const nextIdx =
+      (baseIdx + delta + availableReportStrategies.length) % availableReportStrategies.length;
+    const nextKey = availableReportStrategies[nextIdx];
+    if (nextKey && testReports[nextKey]) {
+      setActiveReport(testReports[nextKey]);
+    }
+  };
 
   return (
     <div className="fs-page">
@@ -883,9 +936,9 @@ export default function ForkSettings() {
             </div>
           )}
 
-          {Object.keys(testSummaries).length > 0 && (
+          {sortedSummaryStrategies.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {strategiesList.map(st => {
+              {sortedSummaryStrategies.map(st => {
                 const sm = testSummaries[st];
                 if (!sm || sm.totalChecks <= 0) return null;
                 const isSelected = activeReport?.strategy === st || (!activeReport && st === currentStrategy);
@@ -899,9 +952,15 @@ export default function ForkSettings() {
                       fontSize: 11,
                       fontFamily: 'monospace',
                       borderColor: isSelected ? '#3b82f6' : undefined,
+                      background: isSelected ? 'rgba(59, 130, 246, 0.14)' : undefined,
                     }}
-                    onClick={() => void handleSelectZapretStrategy(st)}
-                    title={`Нажмите, чтобы выбрать стратегию ${st}`}
+                    onClick={() => {
+                      if (testReports[st]) {
+                        setActiveReport(testReports[st]);
+                      }
+                      void handleSelectZapretStrategy(st);
+                    }}
+                    title={`Показать отчёт и выбрать стратегию ${st}`}
                   >
                     {sm.best ? '★ ' : ''}
                     {st.replace(/\.bat$/i, '')}:{' '}
@@ -934,15 +993,77 @@ export default function ForkSettings() {
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
                   paddingBottom: 6,
                   marginBottom: 6,
                   borderBottom: '1px solid rgba(148, 163, 184, 0.2)',
                   color: '#94a3b8',
                 }}
               >
-                <span style={{ fontWeight: 700, color: '#f8fafc' }}>
-                  Отчёт: {activeReport.strategy} (HTTP OK: {activeReport.summary.httpOk}, ERR: {activeReport.summary.httpErr}, UNSUP: {activeReport.summary.httpUnsup})
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleStepReport(-1)}
+                    disabled={availableReportStrategies.length <= 1}
+                    title="Предыдущий отчёт теста"
+                    aria-label="Предыдущий отчёт теста"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: 24,
+                      height: 22,
+                      borderRadius: 5,
+                      border: '1px solid rgba(148, 163, 184, 0.35)',
+                      background: 'rgba(30, 41, 59, 0.9)',
+                      color: availableReportStrategies.length > 1 ? '#f8fafc' : '#475569',
+                      cursor: availableReportStrategies.length > 1 ? 'pointer' : 'default',
+                      padding: 0,
+                    }}
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStepReport(1)}
+                    disabled={availableReportStrategies.length <= 1}
+                    title="Следующий отчёт теста"
+                    aria-label="Следующий отчёт теста"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: 24,
+                      height: 22,
+                      borderRadius: 5,
+                      border: '1px solid rgba(148, 163, 184, 0.35)',
+                      background: 'rgba(30, 41, 59, 0.9)',
+                      color: availableReportStrategies.length > 1 ? '#f8fafc' : '#475569',
+                      cursor: availableReportStrategies.length > 1 ? 'pointer' : 'default',
+                      padding: 0,
+                    }}
+                  >
+                    <IconChevronRight size={14} />
+                  </button>
+                  {availableReportStrategies.length > 0 && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        padding: '1px 6px',
+                        borderRadius: 4,
+                        background: 'rgba(59, 130, 246, 0.18)',
+                        color: '#93c5fd',
+                        border: '1px solid rgba(59, 130, 246, 0.35)',
+                      }}
+                    >
+                      {currentReportIndex >= 0 ? currentReportIndex + 1 : 1}/{availableReportStrategies.length}
+                    </span>
+                  )}
+                  <span style={{ fontWeight: 700, color: '#f8fafc' }}>
+                    Отчёт: {activeReport.strategy} (HTTP OK: {activeReport.summary.httpOk}, ERR: {activeReport.summary.httpErr}, UNSUP: {activeReport.summary.httpUnsup})
+                  </span>
+                </div>
                 <span style={{ color: '#38bdf8' }}>
                   Успешно: {activeReport.summary.passedChecks}/{activeReport.summary.totalChecks} ({activeReport.summary.successRate}%) · Ср. пинг: {activeReport.summary.avgPingMs} мс
                 </span>

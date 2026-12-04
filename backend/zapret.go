@@ -41,22 +41,94 @@ func isZapretStrategyBat(fileName string) bool {
 	return true
 }
 
+func normalizeStrategyForSort(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	s = strings.TrimSuffix(s, ".bat")
+	var b strings.Builder
+	lastSpace := true
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '(' || ch == ')' || ch == '_' || ch == '-' || ch == ' ' || ch == '\t' {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteByte(ch)
+		lastSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isASCIIDigit(ch byte) bool {
+	return ch >= '0' && ch <= '9'
+}
+
+func compareNaturalStrings(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := isASCIIDigit(a[ia])
+		db := isASCIIDigit(b[ib])
+		if da && db {
+			ja := ia
+			for ja < len(a) && isASCIIDigit(a[ja]) {
+				ja++
+			}
+			jb := ib
+			for jb < len(b) && isASCIIDigit(b[jb]) {
+				jb++
+			}
+			na, _ := strconv.Atoi(a[ia:ja])
+			nb, _ := strconv.Atoi(b[ib:jb])
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			ia = ja
+			ib = jb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func compareZapretStrategyNames(a, b string) int {
+	na := normalizeStrategyForSort(a)
+	nb := normalizeStrategyForSort(b)
+	if cmp := compareNaturalStrings(na, nb); cmp != 0 {
+		return cmp
+	}
+	la := strings.ToLower(strings.TrimSpace(a))
+	lb := strings.ToLower(strings.TrimSpace(b))
+	if la < lb {
+		return -1
+	}
+	if la > lb {
+		return 1
+	}
+	return 0
+}
+
 func sortZapretStrategies(list []string) {
 	sort.Slice(list, func(i, j int) bool {
-		li := strings.ToLower(list[i])
-		lj := strings.ToLower(list[j])
-		gi := strings.HasPrefix(li, "general")
-		gj := strings.HasPrefix(lj, "general")
-		if gi != gj {
-			return gi
-		}
-		if li == "general.bat" && lj != "general.bat" {
-			return true
-		}
-		if lj == "general.bat" && li != "general.bat" {
-			return false
-		}
-		return li < lj
+		return compareZapretStrategyNames(list[i], list[j]) < 0
 	})
 }
 

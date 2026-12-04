@@ -18,7 +18,7 @@ import { logStore } from '../lib/stores/logStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { SaveProfile } from '../../wailsjs/go/backend/App';
 import type { Server, TunnelState, ZapretInfo, ZapretStrategySummary } from '../lib/types';
-import { ZAPRET_SERVER_ID, formatZapretStrategyLabel } from '../lib/types';
+import { ZAPRET_SERVER_ID, formatZapretStrategyLabel, sortZapretStrategies } from '../lib/types';
 import { Connect as WailsConnect, Disconnect as WailsDisconnect, ListProfiles } from '../../wailsjs/go/backend/App';
 import shapeLight from '../assets/shape-light.png';
 import shapeDark from '../assets/shape-dark.png';
@@ -38,7 +38,8 @@ function getZapretExt(): WailsZapretExt | undefined {
   return (window as unknown as { go?: { backend?: { App?: WailsZapretExt } } })?.go?.backend?.App;
 }
 
-const DEFAULT_ZAPRET_STRATEGIES = [
+const DEFAULT_ZAPRET_STRATEGIES = sortZapretStrategies([
+  'general.bat',
   'general (ALT).bat',
   'general (ALT2).bat',
   'general (ALT3).bat',
@@ -47,8 +48,7 @@ const DEFAULT_ZAPRET_STRATEGIES = [
   'general (FAKE TLS AUTO).bat',
   'general (FAKE TLS AUTO ALT).bat',
   'general (MGTS).bat',
-  'general.bat',
-];
+]);
 
 function makeZapretServer(strategy?: string): Server {
   const cleanStrat = (strategy || 'general (ALT).bat').replace(/\.bat$/i, '');
@@ -340,7 +340,7 @@ export default function Connect() {
         const info = await ext.GetZapretInfo();
         setZapretFound(!!info.found);
         if (Array.isArray(info.strategies) && info.strategies.length > 0) {
-          setZapretStrategies(info.strategies);
+          setZapretStrategies(sortZapretStrategies(info.strategies));
         }
         if (info.selected) {
           setZapretStrategy(info.selected);

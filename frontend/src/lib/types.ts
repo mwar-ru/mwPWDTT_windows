@@ -73,6 +73,57 @@ export interface ZapretTestProgress {
   lastReport?: ZapretStrategyTestReport;
 }
 
+export function normalizeStrategyForSort(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/\.bat$/i, '')
+    .replace(/[()_\-\s]+/g, ' ')
+    .trim();
+}
+
+export function compareNaturalStrings(a: string, b: string): number {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const ca = a.charCodeAt(ia);
+    const cb = b.charCodeAt(ib);
+    const da = ca >= 48 && ca <= 57;
+    const db = cb >= 48 && cb <= 57;
+    if (da && db) {
+      let ja = ia;
+      while (ja < a.length && a.charCodeAt(ja) >= 48 && a.charCodeAt(ja) <= 57) ja++;
+      let jb = ib;
+      while (jb < b.length && b.charCodeAt(jb) >= 48 && b.charCodeAt(jb) <= 57) jb++;
+      const na = parseInt(a.slice(ia, ja), 10);
+      const nb = parseInt(b.slice(ib, jb), 10);
+      if (na !== nb) return na < nb ? -1 : 1;
+      ia = ja;
+      ib = jb;
+      continue;
+    }
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    ia++;
+    ib++;
+  }
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return 0;
+}
+
+export function compareZapretStrategies(a: string, b: string): number {
+  const na = normalizeStrategyForSort(a);
+  const nb = normalizeStrategyForSort(b);
+  const cmp = compareNaturalStrings(na, nb);
+  if (cmp !== 0) return cmp;
+  const la = a.trim().toLowerCase();
+  const lb = b.trim().toLowerCase();
+  return la < lb ? -1 : la > lb ? 1 : 0;
+}
+
+export function sortZapretStrategies(list: string[]): string[] {
+  return [...list].sort(compareZapretStrategies);
+}
+
 export function formatZapretStrategyLabel(
   strategy: string,
   summaries?: Record<string, ZapretStrategySummary>,

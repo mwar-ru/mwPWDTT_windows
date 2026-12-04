@@ -247,15 +247,18 @@ func checkSingleZapretTarget(ctx context.Context, t zapretTestTarget) ZapretTarg
 }
 
 type zapretTesterState struct {
-	mu        sync.Mutex
-	running   atomic.Bool
-	cancel    context.CancelFunc
-	summaries map[string]ZapretStrategySummary
-	cachePath string
+	mu               sync.Mutex
+	running          atomic.Bool
+	cancel           context.CancelFunc
+	summaries        map[string]ZapretStrategySummary
+	reports          map[string]ZapretStrategyTestReport
+	cachePath        string
+	reportsCachePath string
 }
 
 var zapretTester = &zapretTesterState{
 	summaries: make(map[string]ZapretStrategySummary),
+	reports:   make(map[string]ZapretStrategyTestReport),
 }
 
 func (zt *zapretTesterState) initCachePath(configDir string) {
@@ -265,11 +268,28 @@ func (zt *zapretTesterState) initCachePath(configDir string) {
 		return
 	}
 	zt.cachePath = filepath.Join(configDir, "zapret_test_summaries.json")
+	zt.reportsCachePath = filepath.Join(configDir, "zapret_test_reports.json")
 	if raw, err := os.ReadFile(zt.cachePath); err == nil {
 		var loaded map[string]ZapretStrategySummary
 		if json.Unmarshal(raw, &loaded) == nil && loaded != nil {
 			zt.summaries = loaded
 			recomputeBestStrategyLocked(zt.summaries)
+		}
+	}
+	if raw, err := os.ReadFile(zt.reportsCachePath); err == nil {
+		var loadedReports map[string]ZapretStrategyTestReport
+		if json.Unmarshal(raw, &loadedReports) == nil && loadedReports != nil {
+			zt.reports = loadedReports
+			syncReportSummariesLocked(zt.summaries, zt.reports)
+		}
+	}
+}
+
+func syncReportSummariesLocked(summaries map[string]ZapretStrategySummary, reports map[string]ZapretStrategyTestReport) {
+	for k, rep := range reports {
+		if sm, ok := summaries[k]; ok {
+			rep.Summary = sm
+			reports[k] = rep
 		}
 	}
 }
@@ -302,11 +322,45 @@ func recomputeBestStrategyLocked(m map[string]ZapretStrategySummary) {
 	}
 }
 
+func (zt *zapretTesterState) saveReport(rep ZapretStrategyTestReport) ZapretStrategyTestReport {
+	zt.mu.Lock()
+	defer zt.mu.Unlock()
+	if zt.summaries == nil {
+		zt.summaries = make(map[string]ZapretStrategySummary)
+	}
+	if zt.reports == nil {
+		zt.reports = make(map[string]ZapretStrategyTestReport)
+	}
+	zt.summaries[rep.Summary.Strategy] = rep.Summary
+	recomputeBestStrategyLocked(zt.summaries)
+	if updatedSummary, ok := zt.summaries[rep.Summary.Strategy]; ok {
+		rep.Summary = updatedSummary
+	}
+	zt.reports[rep.Strategy] = rep
+	syncReportSummariesLocked(zt.summaries, zt.reports)
+
+	if zt.cachePath != "" {
+		if data, err := json.MarshalIndent(zt.summaries, "", "  "); err == nil {
+			_ = os.WriteFile(zt.cachePath, data, 0o644)
+		}
+	}
+	if zt.reportsCachePath != "" {
+		if data, err := json.MarshalIndent(zt.reports, "", "  "); err == nil {
+			_ = os.WriteFile(zt.reportsCachePath, data, 0o644)
+		}
+	}
+	return rep
+}
+
 func (zt *zapretTesterState) saveSummary(s ZapretStrategySummary) {
 	zt.mu.Lock()
 	defer zt.mu.Unlock()
+	if zt.summaries == nil {
+		zt.summaries = make(map[string]ZapretStrategySummary)
+	}
 	zt.summaries[s.Strategy] = s
 	recomputeBestStrategyLocked(zt.summaries)
+	syncReportSummariesLocked(zt.summaries, zt.reports)
 	if zt.cachePath != "" {
 		if data, err := json.MarshalIndent(zt.summaries, "", "  "); err == nil {
 			_ = os.WriteFile(zt.cachePath, data, 0o644)
@@ -319,6 +373,19 @@ func (zt *zapretTesterState) getSummaries() map[string]ZapretStrategySummary {
 	defer zt.mu.Unlock()
 	out := make(map[string]ZapretStrategySummary, len(zt.summaries))
 	for k, v := range zt.summaries {
+		out[k] = v
+	}
+	return out
+}
+
+func (zt *zapretTesterState) getReports() map[string]ZapretStrategyTestReport {
+	zt.mu.Lock()
+	defer zt.mu.Unlock()
+	out := make(map[string]ZapretStrategyTestReport, len(zt.reports))
+	for k, v := range zt.reports {
+		if sm, ok := zt.summaries[k]; ok {
+			v.Summary = sm
+		}
 		out[k] = v
 	}
 	return out
@@ -425,11 +492,11 @@ func runSingleZapretStrategyTest(ctx context.Context, customDir, strategy string
 
 	report.Targets = results
 	report.Summary = summary
-	zapretTester.saveSummary(summary)
+	report = zapretTester.saveReport(report)
 
 	if logf != nil {
 		logf("INFO", fmt.Sprintf("[Zapret Тест] %s: успешно %d/%d (%d%%), средний пинг %d мс",
-			strings.TrimSuffix(chosen, ".bat"), summary.PassedChecks, summary.TotalChecks, summary.SuccessRate, summary.AvgPingMs))
+			strings.TrimSuffix(chosen, ".bat"), report.Summary.PassedChecks, report.Summary.TotalChecks, report.Summary.SuccessRate, report.Summary.AvgPingMs))
 	}
 	return report, nil
 }
@@ -439,6 +506,10 @@ func executeZapretTests(app *App, strategies []string) ([]ZapretStrategyTestRepo
 		return nil, errors.New("тестирование стратегий уже запущено")
 	}
 	defer zapretTester.running.Store(false)
+
+	ordered := append([]string(nil), strategies...)
+	sortZapretStrategies(ordered)
+	strategies = ordered
 
 	ctx, cancel := context.WithCancel(context.Background())
 	zapretTester.mu.Lock()
