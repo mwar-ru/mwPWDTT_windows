@@ -17,8 +17,8 @@ import { toastStore } from '../lib/stores/toastStore';
 import { logStore } from '../lib/stores/logStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { SaveProfile } from '../../wailsjs/go/backend/App';
-import type { Server, TunnelState, ZapretInfo } from '../lib/types';
-import { ZAPRET_SERVER_ID } from '../lib/types';
+import type { Server, TunnelState, ZapretInfo, ZapretStrategySummary } from '../lib/types';
+import { ZAPRET_SERVER_ID, formatZapretStrategyLabel } from '../lib/types';
 import { Connect as WailsConnect, Disconnect as WailsDisconnect, ListProfiles } from '../../wailsjs/go/backend/App';
 import shapeLight from '../assets/shape-light.png';
 import shapeDark from '../assets/shape-dark.png';
@@ -31,6 +31,7 @@ import './Connect.css';
 type WailsZapretExt = {
   GetZapretInfo?: () => Promise<ZapretInfo>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
+  GetZapretTestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
 };
 
 function getZapretExt(): WailsZapretExt | undefined {
@@ -158,19 +159,20 @@ function PowerButton({ theme, tunnelState, isActive, isSpinning, linkFlash, sele
 
 function ServerSelector({
   servers, selected, listOpen, onToggleList, onSelect, onIconClick, onEdit,
-  isZapret, zapretStrategies, zapretStrategy, zapretFound, onChangeZapretStrategy, onOpenZapretSettings,
+  isZapret, zapretStrategies, zapretStrategy, zapretFound, zapretSummaries, onChangeZapretStrategy, onOpenZapretSettings,
 }: {
   servers: Server[]; selected: Server | null; listOpen: boolean;
   onToggleList: () => void; onSelect: (s: Server) => void;
   onIconClick: (e: React.MouseEvent, s: Server) => void; onEdit: (s: Server) => void;
   isZapret: boolean; zapretStrategies: string[]; zapretStrategy: string; zapretFound: boolean;
+  zapretSummaries: Record<string, ZapretStrategySummary>;
   onChangeZapretStrategy: (strat: string) => void; onOpenZapretSettings: () => void;
 }) {
   return (
     <div className="status-bar">
       {isZapret && !listOpen && (
         <div className="zapret-bar">
-          <span className="zapret-bar-label" title={zapretFound ? 'winws.exe найден' : 'Укажите папку zapret в настройках'}>
+          <span className="zapret-bar-label" title={zapretFound ? 'winws2.exe / winws.exe найден' : 'Укажите папку zapret в настройках'}>
             <span className={`zapret-dot${zapretFound ? ' zapret-dot--ok' : ''}`} />
             Стратегия:
           </span>
@@ -182,7 +184,7 @@ function ServerSelector({
           >
             {zapretStrategies.map(st => (
               <option key={st} value={st}>
-                {st.replace(/\.bat$/i, '')}
+                {formatZapretStrategyLabel(st, zapretSummaries, true)}
               </option>
             ))}
           </select>
@@ -190,7 +192,7 @@ function ServerSelector({
             type="button"
             className="zapret-cfg-btn"
             onClick={onOpenZapretSettings}
-            title="Настроить папку Zapret"
+            title="Настроить папку Zapret и протестировать стратегии"
             aria-label="Настроить папку Zapret"
           >
             <IconSettings2 size={15} stroke={2} />
@@ -310,6 +312,7 @@ export default function Connect() {
   );
   const [zapretStrategies, setZapretStrategies] = useState<string[]>(DEFAULT_ZAPRET_STRATEGIES);
   const [zapretFound, setZapretFound] = useState<boolean>(false);
+  const [zapretSummaries, setZapretSummaries] = useState<Record<string, ZapretStrategySummary>>({});
 
   const zapretServer = useMemo(() => makeZapretServer(zapretStrategy), [zapretStrategy]);
   const allServers = useMemo(() => [zapretServer, ...servers], [zapretServer, servers]);
@@ -332,15 +335,20 @@ export default function Connect() {
 
   const refreshZapretInfo = useCallback(async () => {
     try {
-      const fn = getZapretExt()?.GetZapretInfo;
-      if (!fn) return;
-      const info = await fn();
-      setZapretFound(!!info.found);
-      if (Array.isArray(info.strategies) && info.strategies.length > 0) {
-        setZapretStrategies(info.strategies);
+      const ext = getZapretExt();
+      if (ext?.GetZapretInfo) {
+        const info = await ext.GetZapretInfo();
+        setZapretFound(!!info.found);
+        if (Array.isArray(info.strategies) && info.strategies.length > 0) {
+          setZapretStrategies(info.strategies);
+        }
+        if (info.selected) {
+          setZapretStrategy(info.selected);
+        }
       }
-      if (info.selected) {
-        setZapretStrategy(info.selected);
+      if (ext?.GetZapretTestSummaries) {
+        const sumMap = await ext.GetZapretTestSummaries();
+        if (sumMap) setZapretSummaries(sumMap);
       }
     } catch {
       // ignore outside Wails
@@ -349,6 +357,9 @@ export default function Connect() {
 
   useEffect(() => {
     void refreshZapretInfo();
+    const onSumUpdated = () => { void refreshZapretInfo(); };
+    window.addEventListener('mwpwdtt:zapret-summaries-updated', onSumUpdated);
+    return () => window.removeEventListener('mwpwdtt:zapret-summaries-updated', onSumUpdated);
   }, [refreshZapretInfo]);
 
   useEffect(() => {
@@ -854,6 +865,7 @@ export default function Connect() {
           zapretStrategies={zapretStrategies}
           zapretStrategy={zapretStrategy}
           zapretFound={zapretFound}
+          zapretSummaries={zapretSummaries}
           onChangeZapretStrategy={st => void handleChangeZapretStrategy(st)}
           onOpenZapretSettings={() => navigate('/mw-settings')}
         />

@@ -2,11 +2,12 @@ package backend
 
 import (
 	"context"
+	"fmt"
 
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.16"
+const Version = "1.6.0-st.18"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -30,6 +31,7 @@ func NewApp() *App {
 // Startup вызывается Wails после создания webview.
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+	a.ensureZapretTesterInit()
 
 	settings := a.store.LoadSettings()
 	a.bridge = NewBridge(ctx, a.store, a.onBridgeEvent)
@@ -46,6 +48,7 @@ func (a *App) Startup(ctx context.Context) {
 
 // Shutdown вызывается Wails при закрытии приложения.
 func (a *App) Shutdown(ctx context.Context) {
+	zapretTester.stop()
 	if a.bridge != nil {
 		a.bridge.Disconnect()
 	}
@@ -135,17 +138,30 @@ func (a *App) SetObfsAccepted(v bool) error {
 // ZAPRET (EXTERNAL)
 // ═══════════════════════════════════════════════════
 
+func (a *App) ensureZapretTesterInit() {
+	if a.store != nil {
+		zapretTester.initCachePath(a.store.Dir())
+	}
+}
+
 func (a *App) GetZapretInfo() ZapretInfo {
+	a.ensureZapretTesterInit()
 	s := a.store.LoadSettings()
 	return DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
 }
 
 func (a *App) CheckZapretUpdate() ZapretInfo {
+	a.ensureZapretTesterInit()
 	s := a.store.LoadSettings()
 	return CheckZapretUpdate(s.ZapretDir, s.ZapretStrategy)
 }
 
 func (a *App) UpdateZapret() (ZapretInfo, error) {
+	return a.InstallZapretVersion("")
+}
+
+func (a *App) InstallZapretVersion(targetVersion string) (ZapretInfo, error) {
+	a.ensureZapretTesterInit()
 	s := a.store.LoadSettings()
 	wasZapret := a.bridge != nil && a.bridge.IsZapretActive()
 	var lastParams ConnectParams
@@ -156,7 +172,7 @@ func (a *App) UpdateZapret() (ZapretInfo, error) {
 		a.bridge.Disconnect()
 	}
 
-	info, err := UpdateZapretDir(s.ZapretDir, s.ZapretStrategy, "", func(level, msg string) {
+	info, err := UpdateZapretDir(s.ZapretDir, s.ZapretStrategy, targetVersion, func(level, msg string) {
 		a.onBridgeEvent("log", level, msg)
 	})
 	if err != nil {
@@ -174,7 +190,48 @@ func (a *App) UpdateZapret() (ZapretInfo, error) {
 	return info, nil
 }
 
+func (a *App) OpenZapretReleasesPage() {
+	if a.ctx != nil {
+		wails.BrowserOpenURL(a.ctx, ZapretReleasesPageURL)
+	}
+}
+
+func (a *App) GetZapretTestSummaries() map[string]ZapretStrategySummary {
+	a.ensureZapretTesterInit()
+	return zapretTester.getSummaries()
+}
+
+func (a *App) TestZapretStrategy(strategy string) (ZapretStrategyTestReport, error) {
+	a.ensureZapretTesterInit()
+	s := a.store.LoadSettings()
+	info := DiscoverZapret(s.ZapretDir, strategy)
+	chosen := pickZapretStrategy(info.Strategies, strategy)
+	reps, err := executeZapretTests(a, []string{chosen})
+	if err != nil {
+		return ZapretStrategyTestReport{Strategy: chosen, Error: err.Error()}, err
+	}
+	if len(reps) > 0 {
+		return reps[0], nil
+	}
+	return ZapretStrategyTestReport{Strategy: chosen}, nil
+}
+
+func (a *App) TestAllZapretStrategies() ([]ZapretStrategyTestReport, error) {
+	a.ensureZapretTesterInit()
+	s := a.store.LoadSettings()
+	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	if !info.Found || len(info.Strategies) == 0 {
+		return nil, fmt.Errorf("папка Zapret или .bat стратегии не найдены")
+	}
+	return executeZapretTests(a, info.Strategies)
+}
+
+func (a *App) StopZapretTests() {
+	zapretTester.stop()
+}
+
 func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {
+	a.ensureZapretTesterInit()
 	s := a.store.LoadSettings()
 	s.ZapretDir = customDir
 	s.ZapretStrategy = strategy
@@ -207,5 +264,7 @@ func (a *App) CheckUpdate() *UpdateInfo {
 // ═══════════════════════════════════════════════════
 
 func (a *App) onBridgeEvent(name string, args ...any) {
-	wails.EventsEmit(a.ctx, name, args...)
+	if a.ctx != nil {
+		wails.EventsEmit(a.ctx, name, args...)
+	}
 }

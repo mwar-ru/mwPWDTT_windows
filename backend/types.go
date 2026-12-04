@@ -32,6 +32,56 @@ type ZapretInfo struct {
 	LatestVersion      string   `json:"latestVersion,omitempty"`
 	UpdateAvailable    bool     `json:"updateAvailable"`
 	UpdateError        string   `json:"updateError,omitempty"`
+	ReleasesURL        string   `json:"releasesUrl,omitempty"`
+}
+
+// ZapretTargetCheckResult — результат проверки одной цели при тестировании стратегии Zapret.
+type ZapretTargetCheckResult struct {
+	Name       string `json:"name"`
+	URL        string `json:"url,omitempty"`
+	PingTarget string `json:"pingTarget,omitempty"`
+	IsURL      bool   `json:"isUrl"`
+	HTTPStatus string `json:"httpStatus,omitempty"` // OK, ERR, SSL, UNSUP
+	TLS12      string `json:"tls12,omitempty"`      // OK, ERR, SSL, UNSUP
+	TLS13      string `json:"tls13,omitempty"`      // OK, ERR, SSL, UNSUP
+	PingMs     int    `json:"pingMs"`               // -1 при таймауте
+	PingText   string `json:"pingText"`             // "34 мс" или "Таймаут"
+	Passed     int    `json:"passed"`
+	Total      int    `json:"total"`
+}
+
+// ZapretStrategySummary — краткая сводка теста стратегии для отображения в списке выбора.
+type ZapretStrategySummary struct {
+	Strategy     string `json:"strategy"`
+	PassedChecks int    `json:"passedChecks"`
+	TotalChecks  int    `json:"totalChecks"`
+	HttpOK       int    `json:"httpOk"`
+	HttpErr      int    `json:"httpErr"`
+	HttpUnsup    int    `json:"httpUnsup"`
+	PingOK       int    `json:"pingOk"`
+	PingFail     int    `json:"pingFail"`
+	AvgPingMs    int    `json:"avgPingMs"`
+	SuccessRate  int    `json:"successRate"` // 0..100
+	TestedAt     string `json:"testedAt"`
+	Best         bool   `json:"best,omitempty"`
+}
+
+// ZapretStrategyTestReport — полный отчёт тестирования одной стратегии Zapret.
+type ZapretStrategyTestReport struct {
+	Strategy string                    `json:"strategy"`
+	Summary  ZapretStrategySummary     `json:"summary"`
+	Targets  []ZapretTargetCheckResult `json:"targets"`
+	Error    string                    `json:"error,omitempty"`
+}
+
+// ZapretTestProgress — событие прогресса тестирования стратегий.
+type ZapretTestProgress struct {
+	Running         bool                      `json:"running"`
+	CurrentStrategy string                    `json:"currentStrategy"`
+	CurrentIndex    int                       `json:"currentIndex"`
+	TotalStrategies int                       `json:"totalStrategies"`
+	Phase           string                    `json:"phase"`
+	LastReport      *ZapretStrategyTestReport `json:"lastReport,omitempty"`
 }
 
 // ProfileData — данные сервера, хранятся в ~/.config/pwdtt/servers/<name>.json.

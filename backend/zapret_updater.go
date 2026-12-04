@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	RecommendedZapretVersion = "1.10.4"
+	RecommendedZapretVersion = "2.0.0"
+	ZapretReleasesPageURL    = "https://github.com/Flowseal/zapret-discord-youtube/releases"
 	zapretLatestReleaseAPI   = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest"
 	zapretTagReleaseAPIFmt   = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/tags/%s"
 	zapretVersionFileName    = "zapret.version"
@@ -49,8 +50,8 @@ func writeZapretVersionFile(dir, ver string) error {
 	return os.WriteFile(filepath.Join(dir, zapretVersionFileName), []byte(ver+"\n"), 0o644)
 }
 
-// readInstalledZapretVersion reads zapret.version (compatible with the user's .ps1 updater)
-// and falls back to LOCAL_VERSION=... inside service.bat (persisting zapret.version if missing).
+// readInstalledZapretVersion reads zapret.version (compatible with the user's .ps1 updater),
+// .service/version.txt (used in Zapret 2.0.0+), and falls back to LOCAL_VERSION=... inside service.bat.
 func readInstalledZapretVersion(dir string) string {
 	if dir == "" {
 		return ""
@@ -58,6 +59,14 @@ func readInstalledZapretVersion(dir string) string {
 	verFile := filepath.Join(dir, zapretVersionFileName)
 	if raw, err := os.ReadFile(verFile); err == nil {
 		if v := normalizeZapretVersion(string(raw)); v != "" {
+			return v
+		}
+	}
+
+	svcVerFile := filepath.Join(dir, ".service", "version.txt")
+	if raw, err := os.ReadFile(svcVerFile); err == nil {
+		if v := normalizeZapretVersion(string(raw)); v != "" {
+			_ = writeZapretVersionFile(dir, v)
 			return v
 		}
 	}
@@ -119,7 +128,6 @@ func fetchTargetZapretRelease(targetVersion string) (zapretGitHubRelease, error)
 		return fetchLatestZapretRelease()
 	}
 
-	// Flowseal tags are usually "1.10.4" without "v", try both "1.10.4" and "v1.10.4".
 	for _, tag := range []string{clean, "v" + clean} {
 		rel, err := fetchZapretReleaseByURL(fmt.Sprintf(zapretTagReleaseAPIFmt, tag))
 		if err == nil && normalizeZapretVersion(rel.TagName) != "" {
@@ -151,8 +159,8 @@ func CheckZapretUpdate(customDir, preferredStrategy string) ZapretInfo {
 }
 
 // UpdateZapretDir downloads and installs either the latest release (when targetVersion == "")
-// or a specific release tag (e.g. "1.10.4" for rollback/reinstall), preserving *.ps1 scripts,
-// user lists, game_filter.enabled, creating ../zapret_backup, and always writing zapret.version.
+// or a specific release tag (e.g. "2.0.0" for rollback/reinstall), preserving *.ps1 scripts,
+// user lists, game_filter.enabled, youtube_ws.enabled, creating ../zapret_backup, and always writing zapret.version.
 func UpdateZapretDir(customDir, preferredStrategy, targetVersion string, logf func(level, msg string)) (ZapretInfo, error) {
 	logMsg := func(level, msg string) {
 		if logf != nil {
@@ -205,7 +213,7 @@ func UpdateZapretDir(customDir, preferredStrategy, targetVersion string, logf fu
 	}
 
 	if zapret.Stop() {
-		logMsg("INFO", "[Zapret] Остановлен winws.exe перед установкой версии "+targetVer)
+		logMsg("INFO", "[Zapret] Остановлен процесс winws перед установкой версии "+targetVer)
 	}
 
 	logMsg("INFO", fmt.Sprintf("[Zapret] Скачивание %s (v%s)...", chosenAsset.Name, targetVer))
@@ -258,6 +266,7 @@ func UpdateZapretDir(customDir, preferredStrategy, targetVersion string, logf fu
 		filepath.Join("lists", "list-general-user.txt"),
 		filepath.Join("lists", "list-exclude-user.txt"),
 		filepath.Join("utils", "game_filter.enabled"),
+		filepath.Join("utils", "youtube_ws.enabled"),
 	} {
 		full := filepath.Join(targetDir, relPath)
 		if data, err := os.ReadFile(full); err == nil {
@@ -287,7 +296,6 @@ func UpdateZapretDir(customDir, preferredStrategy, targetVersion string, logf fu
 	for _, e := range entries {
 		name := e.Name()
 		lower := strings.ToLower(name)
-		// Keep user's PowerShell scripts and version file intact in targetDir
 		if !e.IsDir() && (strings.HasSuffix(lower, ".ps1") || strings.EqualFold(name, zapretVersionFileName)) {
 			continue
 		}
@@ -384,7 +392,6 @@ func extractZapretZip(zipPath, destDir string) error {
 			}
 			continue
 		}
-		// Never overwrite existing .ps1 scripts in root
 		if filepath.Dir(targetPath) == cleanDest && strings.HasSuffix(strings.ToLower(filepath.Base(targetPath)), ".ps1") {
 			if fileExists(targetPath) {
 				continue

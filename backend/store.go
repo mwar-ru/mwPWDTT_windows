@@ -36,6 +36,14 @@ func NewStore() *Store {
 	return &Store{baseDir: dir}
 }
 
+// Dir возвращает базовую директорию конфига (~/.config/pwdtt).
+func (s *Store) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.baseDir
+}
+
 // ═══════════════════════════════════════════════════
 // SETTINGS — настройки приложения
 // ═══════════════════════════════════════════════════
@@ -253,7 +261,10 @@ func atomicWrite(path string, data []byte) error {
 // NewTestStore создаёт Store с временной директорией (для тестов).
 // Подменяет HOME и, на Windows, AppData — os.UserConfigDir() читает именно их,
 // иначе тесты пишут в реальный конфиг пользователя.
-func NewTestStore(t interface{ TempDir() string; Setenv(string, string) }) *Store {
+func NewTestStore(t interface {
+	TempDir() string
+	Setenv(string, string)
+}) *Store {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
 	t.Setenv("AppData", filepath.Join(dir, "AppData", "Roaming"))

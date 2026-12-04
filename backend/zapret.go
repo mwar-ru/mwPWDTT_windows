@@ -122,7 +122,12 @@ func inspectZapretSingleDir(dir string) (winwsPath string, strategies []string, 
 	}
 	sortZapretStrategies(strategies)
 
-	for _, rel := range []string{filepath.Join("bin", "winws.exe"), "winws.exe"} {
+	for _, rel := range []string{
+		filepath.Join("bin", "winws2.exe"),
+		"winws2.exe",
+		filepath.Join("bin", "winws.exe"),
+		"winws.exe",
+	} {
 		cand := filepath.Join(dir, rel)
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
 			winwsPath = cand
@@ -132,13 +137,14 @@ func inspectZapretSingleDir(dir string) (winwsPath string, strategies []string, 
 	return winwsPath, strategies, winwsPath != "" || len(strategies) > 0
 }
 
-// DiscoverZapret locates the zapret directory, winws.exe, installed version, and available strategy .bat files.
+// DiscoverZapret locates the zapret directory, winws2.exe/winws.exe, installed version, and available strategy .bat files.
 func DiscoverZapret(customDir, preferredStrategy string) ZapretInfo {
 	customDir = strings.TrimSpace(customDir)
 	info := ZapretInfo{
 		CustomDir:          customDir,
 		Strategies:         []string{},
 		RecommendedVersion: RecommendedZapretVersion,
+		ReleasesURL:        ZapretReleasesPageURL,
 	}
 
 	var dirs []string
@@ -199,7 +205,7 @@ func pickZapretStrategy(strategies []string, preferred string) string {
 	return strategies[0]
 }
 
-// resolveZapretGameFilters replicates :game_switch_status from flowseal/zapret-discord-youtube service.bat (v1.10.4+).
+// resolveZapretGameFilters replicates :game_switch_status from flowseal/zapret-discord-youtube service.bat (v1.10.4+ and v2.0.0+).
 func resolveZapretGameFilters(dir string) (gameFilter, gameFilterTCP, gameFilterUDP string) {
 	gameFilter = "12"
 	gameFilterTCP = "12"
@@ -298,6 +304,48 @@ func resolveZapretGameFilters(dir string) (gameFilter, gameFilterTCP, gameFilter
 	return
 }
 
+// resolveZapretYoutubeWS replicates :youtube_ws_status from flowseal/zapret-discord-youtube v2.0.0 service.bat.
+func resolveZapretYoutubeWS(dir string) (youtubeWSOptions, youtubeWSProfile string) {
+	wsFile := filepath.Join(dir, "utils", "youtube_ws.enabled")
+	requestedMode := "ws-disorder"
+	if raw, err := os.ReadFile(wsFile); err == nil {
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if k, v, ok := strings.Cut(line, "="); ok && strings.EqualFold(strings.TrimSpace(k), "mode") {
+				val := strings.ToLower(strings.TrimSpace(v))
+				if val != "" {
+					requestedMode = val
+				}
+			}
+		}
+	} else {
+		if st, err := os.Stat(filepath.Join(dir, "utils")); err == nil && st.IsDir() {
+			_ = os.WriteFile(wsFile, []byte("mode=ws-disorder\r\n"), 0o644)
+		}
+	}
+
+	var actions, extra string
+	switch requestedMode {
+	case "disabled":
+		return "", ""
+	case "ws-fake":
+		actions = "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero"
+		extra = "--blob=gz:0x00000000"
+	case "ws-disorder2":
+		actions = "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"
+	default: // "ws-disorder"
+		actions = "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero"
+	}
+
+	youtubeWSOptions = `--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"`
+	if extra != "" {
+		youtubeWSOptions += " " + extra
+	}
+	youtubeWSProfile = `--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello ` + actions + ` --new`
+	return youtubeWSOptions, youtubeWSProfile
+}
+
 // ensureZapretUserLists replicates :load_user_lists from flowseal/zapret-discord-youtube service.bat.
 func ensureZapretUserLists(dir string) {
 	listsDir := filepath.Join(dir, "lists")
@@ -322,7 +370,12 @@ func ensureZapretUserLists(dir string) {
 	}
 }
 
-// ParseZapretBat extracts the winws.exe executable path and CLI arguments from a flowseal strategy .bat file.
+func isWinwsExeToken(tok string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tok))
+	return strings.HasSuffix(lower, "winws2.exe") || strings.HasSuffix(lower, "winws.exe")
+}
+
+// ParseZapretBat extracts the winws2.exe / winws.exe executable path and CLI arguments from a flowseal strategy .bat file.
 func ParseZapretBat(dir, batFile string) (exePath string, args []string, err error) {
 	batPath := batFile
 	if !filepath.IsAbs(batPath) {
@@ -338,7 +391,9 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 	baseDir := filepath.Clean(dir) + string(filepath.Separator)
 	binDir := filepath.Join(dir, "bin") + string(filepath.Separator)
 	listsDir := filepath.Join(dir, "lists") + string(filepath.Separator)
+	luaDir := filepath.Join(dir, "lua") + string(filepath.Separator)
 	gameFilter, gameFilterTCP, gameFilterUDP := resolveZapretGameFilters(dir)
+	youtubeWSOptions, youtubeWSProfile := resolveZapretYoutubeWS(dir)
 
 	text := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
 	rawLines := strings.Split(text, "\n")
@@ -353,6 +408,10 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 			continue
 		}
 		if cur.Len() > 0 {
+			ts := strings.TrimSpace(trimmedRight)
+			if ts == "" || strings.HasPrefix(ts, "::") || strings.HasPrefix(strings.ToLower(ts), "rem ") {
+				continue
+			}
 			cur.WriteString(trimmedRight)
 			logicalLines = append(logicalLines, cur.String())
 			cur.Reset()
@@ -370,6 +429,8 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 		"%bin%", binDir,
 		"%LISTS%", listsDir,
 		"%lists%", listsDir,
+		"%LUA%", luaDir,
+		"%lua%", luaDir,
 		"%GameFilterTCP%", gameFilterTCP,
 		"%GAMEFILTERTCP%", gameFilterTCP,
 		"%gamefiltertcp%", gameFilterTCP,
@@ -379,6 +440,12 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 		"%GameFilter%", gameFilter,
 		"%GAMEFILTER%", gameFilter,
 		"%gamefilter%", gameFilter,
+		"%YoutubeWSOptions%", youtubeWSOptions,
+		"%YOUTUBEWSOPTIONS%", youtubeWSOptions,
+		"%youtubewsoptions%", youtubeWSOptions,
+		"%YoutubeWSProfile%", youtubeWSProfile,
+		"%YOUTUBEWSPROFILE%", youtubeWSProfile,
+		"%youtubewsprofile%", youtubeWSProfile,
 	)
 
 	var winwsLine string
@@ -387,26 +454,27 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 		if tl == "" || strings.HasPrefix(tl, "::") || strings.HasPrefix(strings.ToLower(tl), "rem ") {
 			continue
 		}
-		if strings.Contains(strings.ToLower(tl), "winws.exe") {
+		lower := strings.ToLower(tl)
+		if strings.Contains(lower, "winws2.exe") || strings.Contains(lower, "winws.exe") {
 			winwsLine = replacer.Replace(tl)
 			break
 		}
 	}
 
 	if winwsLine == "" {
-		return "", nil, fmt.Errorf("в файле %s не найден вызов winws.exe", filepath.Base(batPath))
+		return "", nil, fmt.Errorf("в файле %s не найден вызов winws2.exe / winws.exe", filepath.Base(batPath))
 	}
 
 	tokens := splitBatchCommandLine(winwsLine)
 	winwsIdx := -1
 	for i, tok := range tokens {
-		if strings.HasSuffix(strings.ToLower(tok), "winws.exe") {
+		if isWinwsExeToken(tok) {
 			winwsIdx = i
 			break
 		}
 	}
 	if winwsIdx == -1 {
-		return "", nil, fmt.Errorf("не удалось разобрать путь к winws.exe в %s", filepath.Base(batPath))
+		return "", nil, fmt.Errorf("не удалось разобрать путь к winws2.exe / winws.exe в %s", filepath.Base(batPath))
 	}
 
 	exeCandidate := tokens[winwsIdx]
@@ -414,9 +482,16 @@ func ParseZapretBat(dir, batFile string) (exePath string, args []string, err err
 		exeCandidate = filepath.Join(dir, exeCandidate)
 	}
 	if !fileExists(exeCandidate) {
-		alt := filepath.Join(dir, "bin", "winws.exe")
-		if fileExists(alt) {
-			exeCandidate = alt
+		foundAlt := ""
+		for _, altName := range []string{"winws2.exe", "winws.exe"} {
+			alt := filepath.Join(dir, "bin", altName)
+			if fileExists(alt) {
+				foundAlt = alt
+				break
+			}
+		}
+		if foundAlt != "" {
+			exeCandidate = foundAlt
 		} else {
 			return "", nil, fmt.Errorf("не найден исполняемый файл %s", exeCandidate)
 		}
@@ -461,7 +536,7 @@ func buildWinDivertPortClause(field, spec string) string {
 	return strings.Join(parts, " or ")
 }
 
-// BuildZapretProxyRawFilter creates a WinDivert filter for winws.exe (--wf-raw) that
+// BuildZapretProxyRawFilter creates a WinDivert filter for winws2.exe / winws.exe (--wf-raw) that
 // restricts DPI desync exclusively to traffic leaving/entering the physical NIC on our
 // SOCKS5 proxy's dedicated source port pool (45000..45999) and excludes mihomo's Fake-IP (198.18.0.0/15).
 func BuildZapretProxyRawFilter(tcpSpec, udpSpec string, physIfIndex uint32, portMin, portMax int) string {
@@ -531,9 +606,22 @@ func applyZapretRuntimeFilter(args []string, physIfIndex uint32, proxyOnly bool)
 		switch {
 		case strings.HasPrefix(lower, "--wf-tcp="):
 			tcpSpec = a[len("--wf-tcp="):]
+		case strings.HasPrefix(lower, "--wf-tcp-out="):
+			tcpSpec = a[len("--wf-tcp-out="):]
+		case strings.HasPrefix(lower, "--wf-tcp-in="):
+			if tcpSpec == "" {
+				tcpSpec = a[len("--wf-tcp-in="):]
+			}
 		case strings.HasPrefix(lower, "--wf-udp="):
 			udpSpec = a[len("--wf-udp="):]
-		case strings.HasPrefix(lower, "--wf-iface="),
+		case strings.HasPrefix(lower, "--wf-udp-out="):
+			udpSpec = a[len("--wf-udp-out="):]
+		case strings.HasPrefix(lower, "--wf-udp-in="):
+			if udpSpec == "" {
+				udpSpec = a[len("--wf-udp-in="):]
+			}
+		case strings.HasPrefix(lower, "--wf-tcp-empty="),
+			strings.HasPrefix(lower, "--wf-iface="),
 			strings.HasPrefix(lower, "--wf-raw="),
 			strings.HasPrefix(lower, "--wf-raw-part="):
 		// replaced by scoped proxy --wf-raw filter
@@ -631,7 +719,7 @@ func (z *zapretRunner) Start(customDir, strategy string, proxyOnly bool, logf fu
 	cmd.Stderr = &outBuf
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("запуск winws.exe (%s): %w", chosen, err)
+		return fmt.Errorf("запуск %s (%s): %w", filepath.Base(exePath), chosen, err)
 	}
 
 	done := make(chan struct{})
@@ -649,7 +737,7 @@ func (z *zapretRunner) Start(customDir, strategy string, proxyOnly bool, logf fu
 		} else if physIfIdx > 0 {
 			modeNote = fmt.Sprintf("глобальный режим, физический IfIdx=%d", physIfIdx)
 		}
-		logf("INFO", fmt.Sprintf("[Zapret] Стратегия «%s» запущена скрыто (PID %d, %s)", strings.TrimSuffix(chosen, ".bat"), cmd.Process.Pid, modeNote))
+		logf("INFO", fmt.Sprintf("[Zapret] Стратегия «%s» запущена скрыто (%s, PID %d, %s)", strings.TrimSuffix(chosen, ".bat"), filepath.Base(exePath), cmd.Process.Pid, modeNote))
 	}
 
 	go func(c *exec.Cmd, ch chan struct{}, buf *bytes.Buffer) {

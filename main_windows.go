@@ -45,6 +45,9 @@ var (
 func showMainWindow(ctx context.Context) {
 	wailsruntime.WindowUnminimise(ctx)
 	wailsruntime.WindowShow(ctx)
+	wailsruntime.WindowSetAlwaysOnTop(ctx, true)
+	wailsruntime.WindowSetAlwaysOnTop(ctx, false)
+	bringMainWindowToFront("mwPWDTT_windows")
 }
 
 func startTray(ctx context.Context) {

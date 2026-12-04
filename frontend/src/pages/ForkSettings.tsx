@@ -13,11 +13,23 @@ import {
   IconDeviceDesktop,
   IconBolt,
   IconFolder,
+  IconExternalLink,
+  IconPlayerPlay,
+  IconPlayerStop,
+  IconTrophy,
 } from '@tabler/icons-react';
 import appIcon from '../assets/app-icon.png';
 import { settingsStore } from '../lib/store';
-import type { AppSettings, ZapretInfo } from '../lib/types';
+import type {
+  AppSettings,
+  ZapretInfo,
+  ZapretStrategySummary,
+  ZapretStrategyTestReport,
+  ZapretTestProgress,
+} from '../lib/types';
+import { formatZapretStrategyLabel } from '../lib/types';
 import { CheckUpdate, GetVersion } from '../../wailsjs/go/backend/App';
+import { EventsOn, BrowserOpenURL } from '../../wailsjs/runtime/runtime';
 import { toastStore } from '../lib/stores/toastStore';
 import { tunnelStore } from '../lib/stores/tunnelStore';
 import { themeStore } from '../lib/stores/themeStore';
@@ -32,6 +44,8 @@ import {
 import { getUpdatePauseState, setPauseNextUpdate } from '../lib/utils/updateSkip';
 import './ForkSettings.css';
 
+const ZAPRET_RELEASES_URL = 'https://github.com/Flowseal/zapret-discord-youtube/releases';
+
 type WailsAppExt = {
   GetStartMinimized?: () => Promise<boolean>;
   SetStartMinimized?: (v: boolean) => Promise<void>;
@@ -40,12 +54,40 @@ type WailsAppExt = {
   CheckZapretUpdate?: () => Promise<ZapretInfo>;
   UpdateZapret?: () => Promise<ZapretInfo>;
   InstallZapretVersion?: (targetVersion: string) => Promise<ZapretInfo>;
+  OpenZapretReleasesPage?: () => Promise<void>;
+  GetZapretTestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
+  TestZapretStrategy?: (strategy: string) => Promise<ZapretStrategyTestReport>;
+  TestAllZapretStrategies?: () => Promise<ZapretStrategyTestReport[]>;
+  StopZapretTests?: () => Promise<void>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
   PickZapretDirDialog?: () => Promise<string>;
 };
 
 function getAppExt(): WailsAppExt | undefined {
   return (window as unknown as { go?: { backend?: { App?: WailsAppExt } } })?.go?.backend?.App;
+}
+
+function tokenBadgeStyle(status?: string): { color: string; bg: string; border: string } {
+  const s = (status || '').toUpperCase();
+  if (s === 'OK') {
+    return {
+      color: '#10b981',
+      bg: 'rgba(16, 185, 129, 0.14)',
+      border: 'rgba(16, 185, 129, 0.35)',
+    };
+  }
+  if (s === 'UNSUP') {
+    return {
+      color: '#f59e0b',
+      bg: 'rgba(245, 158, 11, 0.14)',
+      border: 'rgba(245, 158, 11, 0.35)',
+    };
+  }
+  return {
+    color: '#ef4444',
+    bg: 'rgba(239, 68, 68, 0.14)',
+    border: 'rgba(239, 68, 68, 0.35)',
+  };
 }
 
 export default function ForkSettings() {
@@ -59,6 +101,11 @@ export default function ForkSettings() {
   const [checkingZapretVer, setCheckingZapretVer] = useState(false);
   const [updatingZapret, setUpdatingZapret] = useState(false);
 
+  const [testSummaries, setTestSummaries] = useState<Record<string, ZapretStrategySummary>>({});
+  const [testingZapret, setTestingZapret] = useState(false);
+  const [testProgress, setTestProgress] = useState<ZapretTestProgress | null>(null);
+  const [activeReport, setActiveReport] = useState<ZapretStrategyTestReport | null>(null);
+
   const proxyEnabled = !!settings.proxyMode;
   const proxyPort = settings.proxyPort || 10808;
   const isUpdatePaused = updatePause.pausedNext || Boolean(updatePause.skippedVersion);
@@ -69,6 +116,21 @@ export default function ForkSettings() {
       settingsStore.save(next);
       return next;
     });
+  }, []);
+
+  const refreshTestSummaries = useCallback(async () => {
+    try {
+      const ext = getAppExt();
+      if (ext?.GetZapretTestSummaries) {
+        const map = await ext.GetZapretTestSummaries();
+        if (map) {
+          setTestSummaries(map);
+          window.dispatchEvent(new Event('mwpwdtt:zapret-summaries-updated'));
+        }
+      }
+    } catch {
+      // ignore
+    }
   }, []);
 
   const refreshZapret = useCallback(async (checkRemote = true) => {
@@ -82,6 +144,7 @@ export default function ForkSettings() {
           updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
         }));
       }
+      void refreshTestSummaries();
       if (checkRemote && ext?.CheckZapretUpdate) {
         setCheckingZapretVer(true);
         try {
@@ -94,7 +157,7 @@ export default function ForkSettings() {
     } catch {
       // ignore
     }
-  }, []);
+  }, [refreshTestSummaries]);
 
   useEffect(() => {
     const unsubSettings = settingsStore.subscribe(s => setSettings(s));
@@ -104,6 +167,20 @@ export default function ForkSettings() {
 
     GetVersion().then(setVersion).catch(() => {});
     void refreshZapret(true);
+
+    let offProgress: (() => void) | undefined;
+    try {
+      offProgress = EventsOn('zapret_test_progress', (prog: ZapretTestProgress) => {
+        setTestProgress(prog);
+        setTestingZapret(Boolean(prog?.running));
+        if (prog?.lastReport) {
+          setActiveReport(prog.lastReport);
+          void refreshTestSummaries();
+        }
+      });
+    } catch {
+      // outside Wails runtime
+    }
 
     const ext = getAppExt();
     if (ext?.GetStartMinimized) {
@@ -116,9 +193,24 @@ export default function ForkSettings() {
     return () => {
       unsubSettings();
       unsubTheme();
+      if (offProgress) offProgress();
       window.removeEventListener('mwpwdtt:update-pause-changed', onPauseChanged);
     };
-  }, [update, refreshZapret]);
+  }, [update, refreshZapret, refreshTestSummaries]);
+
+  const handleOpenZapretReleases = async () => {
+    const url = zapretInfo?.releasesUrl || ZAPRET_RELEASES_URL;
+    try {
+      const ext = getAppExt();
+      if (ext?.OpenZapretReleasesPage) {
+        await ext.OpenZapretReleasesPage();
+        return;
+      }
+      BrowserOpenURL(url);
+    } catch {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   const handlePickZapretDir = async () => {
     try {
@@ -137,7 +229,7 @@ export default function ForkSettings() {
       toastStore.show(
         info.found
           ? `Папка Zapret подключена (найдено стратегий: ${info.strategies.length})`
-          : 'Папка выбрана, но bin\\winws.exe или .bat стратегии не найдены',
+          : 'Папка выбрана, но bin\\winws2.exe (или winws.exe) и .bat стратегии не найдены',
         3500,
       );
     } catch (e) {
@@ -236,7 +328,7 @@ export default function ForkSettings() {
   const handleInstallRecommendedZapret = async () => {
     if (updatingZapret) return;
     const ext = getAppExt();
-    const recVer = zapretInfo?.recommendedVersion || '1.10.4';
+    const recVer = zapretInfo?.recommendedVersion || '2.0.0';
     if (!ext?.InstallZapretVersion && !ext?.UpdateZapret) {
       toastStore.show('Доступно только в Windows-сборке', 3000);
       return;
@@ -260,6 +352,68 @@ export default function ForkSettings() {
       toastStore.show(`Ошибка установки Zapret v${recVer}: ${msg}`, 4500);
     } finally {
       setUpdatingZapret(false);
+    }
+  };
+
+  const handleTestCurrentStrategy = async () => {
+    if (testingZapret || updatingZapret) return;
+    const ext = getAppExt();
+    if (!ext?.TestZapretStrategy) {
+      toastStore.show('Тестирование стратегий доступно в Windows-сборке', 3000);
+      return;
+    }
+    const strat = settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
+    setTestingZapret(true);
+    try {
+      const rep = await ext.TestZapretStrategy(strat);
+      setActiveReport(rep);
+      await refreshTestSummaries();
+      toastStore.show(
+        `Тест ${strat.replace(/\.bat$/i, '')}: успешно ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ср. пинг ${rep.summary.avgPingMs} мс`,
+        4000,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка теста стратегии: ${msg}`, 4000);
+    } finally {
+      setTestingZapret(false);
+    }
+  };
+
+  const handleTestAllStrategies = async () => {
+    if (testingZapret || updatingZapret) return;
+    const ext = getAppExt();
+    if (!ext?.TestAllZapretStrategies) {
+      toastStore.show('Тестирование стратегий доступно в Windows-сборке', 3000);
+      return;
+    }
+    setTestingZapret(true);
+    toastStore.show('Запущено тестирование всех стратегий Zapret...', 3500);
+    try {
+      const reps = await ext.TestAllZapretStrategies();
+      await refreshTestSummaries();
+      if (reps && reps.length > 0) {
+        const best = reps.find(r => r.summary.best) || reps[0];
+        setActiveReport(best);
+        toastStore.show(
+          `Тестирование завершено. Лучшая стратегия: ${best.strategy.replace(/\.bat$/i, '')} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс)`,
+          4500,
+        );
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка тестирования: ${msg}`, 4000);
+    } finally {
+      setTestingZapret(false);
+    }
+  };
+
+  const handleStopTests = async () => {
+    try {
+      await getAppExt()?.StopZapretTests?.();
+      toastStore.show('Остановка тестирования...', 2500);
+    } catch {
+      // ignore
     }
   };
 
@@ -390,7 +544,7 @@ export default function ForkSettings() {
     settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
 
   const zapretInstalled = zapretInfo?.installedVersion || '';
-  const zapretRecommended = zapretInfo?.recommendedVersion || '1.10.4';
+  const zapretRecommended = zapretInfo?.recommendedVersion || '2.0.0';
   const zapretLatest = zapretInfo?.latestVersion || '';
   const canUpdateZapret =
     Boolean(zapretInfo?.found) &&
@@ -398,6 +552,9 @@ export default function ForkSettings() {
     (Boolean(zapretInfo?.updateAvailable) ||
       !zapretInstalled ||
       zapretInstalled.toLowerCase() !== zapretLatest.toLowerCase());
+
+  const bestSummary = Object.values(testSummaries).find(s => s.best);
+  const currentSummary = testSummaries[currentStrategy];
 
   return (
     <div className="fs-page">
@@ -411,7 +568,7 @@ export default function ForkSettings() {
           </div>
           <div>
             <h2 className="fs-title">Настройки mwPWDTT</h2>
-            <span className="fs-subtitle">Оформление, внешний Zapret, трей, автоподключение, mihomo и обновления</span>
+            <span className="fs-subtitle">Оформление, внешний Zapret 2.0, тест стратегий, трей, mihomo и обновления</span>
           </div>
         </div>
         <span className="fs-ver-pill">v{version}</span>
@@ -419,9 +576,21 @@ export default function ForkSettings() {
 
       {/* Внешний Zapret (Discord / YouTube) */}
       <div className="fs-card">
-        <div className="fs-card-head">
-          <IconBolt size={16} />
-          <span>Внешний Zapret (flowseal/zapret-discord-youtube)</span>
+        <div className="fs-card-head" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <IconBolt size={16} />
+            <span>Внешний Zapret (flowseal/zapret-discord-youtube)</span>
+          </div>
+          <button
+            type="button"
+            className="fs-btn"
+            style={{ padding: '4px 10px', fontSize: 11.5 }}
+            onClick={() => void handleOpenZapretReleases()}
+            title="Открыть страницу релизов Flowseal/zapret-discord-youtube на GitHub"
+          >
+            <IconExternalLink size={13} />
+            Релизы на GitHub
+          </button>
         </div>
 
         <div className="fs-row">
@@ -430,12 +599,12 @@ export default function ForkSettings() {
               Папка Zapret
               <span className="fs-badge">
                 {zapretInfo?.found
-                  ? `найден winws.exe · стратегий: ${zapretInfo.strategies.length}`
+                  ? `найден ${zapretInfo.winwsPath?.toLowerCase().endsWith('winws2.exe') ? 'winws2.exe' : 'winws.exe'} · стратегий: ${zapretInfo.strategies.length}`
                   : 'ожидание папки'}
               </span>
             </span>
             <span className="fs-row-desc">
-              По умолчанию ищется в папке с самой программой (или в подпапке zapret). Вы можете положить программу прямо в папку zapret либо указать кастомный путь ниже — winws.exe запускается скрыто без окон консоли.
+              Полная поддержка Zapret v2.0.0 (winws2.exe + lua) и v1.x (winws.exe). По умолчанию ищется в папке с самой программой (или в подпапке zapret) и запускается скрыто без окон консоли.
             </span>
           </div>
         </div>
@@ -561,7 +730,7 @@ export default function ForkSettings() {
                     ? 'Установка...'
                     : zapretInstalled === zapretRecommended
                       ? `Переустановить v${zapretRecommended} (рек.)`
-                      : `Откатить до v${zapretRecommended} (рек.)`}
+                      : `Установить v${zapretRecommended} (рек.)`}
                 </button>
               </div>
             </div>
@@ -570,23 +739,272 @@ export default function ForkSettings() {
 
         <div className="fs-row">
           <div className="fs-row-text">
-            <span className="fs-row-label">Стратегия (.bat)</span>
+            <span className="fs-row-label">
+              Стратегия (.bat)
+              {currentSummary && currentSummary.totalChecks > 0 && (
+                <span
+                  className="fs-badge"
+                  style={{
+                    color: currentSummary.successRate >= 80 ? '#10b981' : currentSummary.successRate >= 50 ? '#f59e0b' : '#ef4444',
+                    background:
+                      currentSummary.successRate >= 80
+                        ? 'rgba(16, 185, 129, 0.14)'
+                        : currentSummary.successRate >= 50
+                          ? 'rgba(245, 158, 11, 0.14)'
+                          : 'rgba(239, 68, 68, 0.14)',
+                    borderColor:
+                      currentSummary.successRate >= 80
+                        ? 'rgba(16, 185, 129, 0.35)'
+                        : currentSummary.successRate >= 50
+                          ? 'rgba(245, 158, 11, 0.35)'
+                          : 'rgba(239, 68, 68, 0.35)',
+                  }}
+                >
+                  ✓ {currentSummary.passedChecks}/{currentSummary.totalChecks} · {currentSummary.avgPingMs} мс
+                </span>
+              )}
+            </span>
             <span className="fs-row-desc">
-              Выбранный батник разбирается автоматически, а при включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
+              В списке отображается краткая сводка последнего теста (успешные проверки и средний пинг). При включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
             </span>
           </div>
           <select
             className="fs-port-input"
-            style={{ width: 220, fontFamily: 'inherit' }}
+            style={{ width: 280, fontFamily: 'inherit' }}
             value={currentStrategy}
             onChange={e => void handleSelectZapretStrategy(e.target.value)}
           >
             {strategiesList.map(st => (
               <option key={st} value={st}>
-                {st}
+                {formatZapretStrategyLabel(st, testSummaries, false)}
               </option>
             ))}
           </select>
+        </div>
+
+        {/* Встроенное тестирование стратегий Zapret */}
+        <div
+          className="fs-proxy-box"
+          style={{
+            flexDirection: 'column',
+            alignItems: 'stretch',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>Тестирование стратегий (HTTP / TLS 1.2 / TLS 1.3 / Ping)</span>
+                {bestSummary && (
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: '2px 7px',
+                      borderRadius: 6,
+                      color: '#10b981',
+                      background: 'rgba(16, 185, 129, 0.14)',
+                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                    }}
+                  >
+                    <IconTrophy size={12} />
+                    Лучшая: {bestSummary.strategy.replace(/\.bat$/i, '')} ({bestSummary.passedChecks}/{bestSummary.totalChecks} · {bestSummary.avgPingMs} мс)
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
+                Проверяет доступность Discord, YouTube, Google, Cloudflare и DNS из utils\targets.txt прямо в приложении и сохраняет пинг/успешность в список выбора стратегий.
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {!testingZapret ? (
+                <>
+                  <button
+                    type="button"
+                    className="fs-btn"
+                    onClick={() => void handleTestCurrentStrategy()}
+                    disabled={!zapretInfo?.found || updatingZapret}
+                  >
+                    <IconPlayerPlay size={14} />
+                    Тест текущей
+                  </button>
+                  <button
+                    type="button"
+                    className="fs-btn"
+                    onClick={() => void handleTestAllStrategies()}
+                    disabled={!zapretInfo?.found || updatingZapret}
+                    style={{
+                      background: 'rgba(59, 130, 246, 0.14)',
+                      borderColor: 'rgba(59, 130, 246, 0.45)',
+                    }}
+                  >
+                    <IconPlayerPlay size={14} />
+                    Протестировать все ({strategiesList.length})
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="fs-btn"
+                  onClick={() => void handleStopTests()}
+                  style={{
+                    background: 'rgba(239, 68, 68, 0.16)',
+                    color: '#ef4444',
+                    borderColor: 'rgba(239, 68, 68, 0.4)',
+                  }}
+                >
+                  <IconPlayerStop size={14} />
+                  Остановить тест
+                </button>
+              )}
+            </div>
+          </div>
+
+          {testingZapret && testProgress && (
+            <div
+              style={{
+                fontSize: 12,
+                fontFamily: 'monospace',
+                padding: '7px 10px',
+                borderRadius: 8,
+                background: 'rgba(59, 130, 246, 0.12)',
+                border: '1px solid rgba(59, 130, 246, 0.3)',
+                color: '#3b82f6',
+              }}
+            >
+              [{testProgress.currentIndex}/{testProgress.totalStrategies}] {testProgress.phase}
+            </div>
+          )}
+
+          {Object.keys(testSummaries).length > 0 && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {strategiesList.map(st => {
+                const sm = testSummaries[st];
+                if (!sm || sm.totalChecks <= 0) return null;
+                const isSelected = activeReport?.strategy === st || (!activeReport && st === currentStrategy);
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    className="fs-btn"
+                    style={{
+                      padding: '4px 8px',
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      borderColor: isSelected ? '#3b82f6' : undefined,
+                    }}
+                    onClick={() => void handleSelectZapretStrategy(st)}
+                    title={`Нажмите, чтобы выбрать стратегию ${st}`}
+                  >
+                    {sm.best ? '★ ' : ''}
+                    {st.replace(/\.bat$/i, '')}:{' '}
+                    <span style={{ color: sm.successRate >= 80 ? '#10b981' : sm.successRate >= 50 ? '#f59e0b' : '#ef4444' }}>
+                      {sm.passedChecks}/{sm.totalChecks}
+                    </span>{' '}
+                    · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {activeReport && activeReport.targets && activeReport.targets.length > 0 && (
+            <div
+              style={{
+                borderRadius: 9,
+                padding: '10px 12px',
+                background: '#0f172a',
+                color: '#e2e8f0',
+                fontFamily: 'monospace',
+                fontSize: 11.5,
+                maxHeight: 270,
+                overflowY: 'auto',
+                border: '1px solid rgba(148, 163, 184, 0.25)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  paddingBottom: 6,
+                  marginBottom: 6,
+                  borderBottom: '1px solid rgba(148, 163, 184, 0.2)',
+                  color: '#94a3b8',
+                }}
+              >
+                <span style={{ fontWeight: 700, color: '#f8fafc' }}>
+                  Отчёт: {activeReport.strategy} (HTTP OK: {activeReport.summary.httpOk}, ERR: {activeReport.summary.httpErr}, UNSUP: {activeReport.summary.httpUnsup})
+                </span>
+                <span style={{ color: '#38bdf8' }}>
+                  Успешно: {activeReport.summary.passedChecks}/{activeReport.summary.totalChecks} ({activeReport.summary.successRate}%) · Ср. пинг: {activeReport.summary.avgPingMs} мс
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {activeReport.targets.map(t => (
+                  <div
+                    key={t.name}
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'minmax(150px, 1.3fr) minmax(230px, 2fr) 95px',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '2px 0',
+                    }}
+                  >
+                    <span style={{ color: '#f1f5f9', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {t.name}
+                    </span>
+
+                    {t.isUrl ? (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {[
+                          { label: 'HTTP', val: t.httpStatus },
+                          { label: 'TLS1.2', val: t.tls12 },
+                          { label: 'TLS1.3', val: t.tls13 },
+                        ].map(item => {
+                          const st = tokenBadgeStyle(item.val);
+                          return (
+                            <span
+                              key={item.label}
+                              style={{
+                                padding: '1px 6px',
+                                borderRadius: 4,
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                color: st.color,
+                                background: st.bg,
+                                border: `1px solid ${st.border}`,
+                              }}
+                            >
+                              {item.label}:{item.val || 'ERR'}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <span style={{ color: '#64748b', fontSize: 11 }}>ICMP / TCP DNS probe</span>
+                    )}
+
+                    <span
+                      style={{
+                        textAlign: 'right',
+                        fontWeight: 700,
+                        color: t.pingMs >= 0 ? '#22d3ee' : '#f59e0b',
+                      }}
+                    >
+                      Ping: {t.pingText}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -668,7 +1086,7 @@ export default function ForkSettings() {
           <div className="fs-row-text">
             <span className="fs-row-label">Запускать свёрнутым в трей</span>
             <span className="fs-row-desc">
-              Открывать программу сразу в системном трее без показа главного окна (удобно вместе с автозапуском и автоподключением).
+              Открывать программу сразу в системном трее без показа главного окна (при разворачивании из трея окно всегда выводится поверх всех окон и получает фокус).
             </span>
           </div>
           <button
