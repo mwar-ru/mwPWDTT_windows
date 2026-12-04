@@ -41,11 +41,76 @@ var (
 	trayStopOnce sync.Once
 	trayExitOnce sync.Once
 
-	domReady     atomic.Bool
-	domReadyCh   = make(chan struct{})
-	domReadyOnce sync.Once
-	showWinReqCh = make(chan string, 1)
+	domReady              atomic.Bool
+	domReadyCh            = make(chan struct{})
+	domReadyOnce          sync.Once
+	showWinReqCh          = make(chan string, 1)
+	restoreMaxOnFirstShow atomic.Bool
+
+	winStateMu     sync.Mutex
+	trackedWinW    = 900
+	trackedWinH    = 600
+	trackedWinMax  = false
+	savedWinW      = 900
+	savedWinH      = 600
+	savedWinMax    = false
+	winStateDirty  = false
+	winLastChanged time.Time
 )
+
+func initWindowTracker(w, h int, maximised, deferMaximise bool) {
+	winStateMu.Lock()
+	trackedWinW, trackedWinH, trackedWinMax = w, h, maximised
+	savedWinW, savedWinH, savedWinMax = w, h, maximised
+	winStateDirty = false
+	winStateMu.Unlock()
+	restoreMaxOnFirstShow.Store(deferMaximise)
+}
+
+func sampleAndMaybeSaveWindowState(ctx context.Context, app *backend.App, forceFlush bool) {
+	if app == nil || !domReady.Load() {
+		return
+	}
+	if !wailsruntime.WindowIsMinimised(ctx) && isMainWindowVisible("mwPWDTT_windows") {
+		isMax := wailsruntime.WindowIsMaximised(ctx)
+		w, h := 0, 0
+		if !isMax {
+			w, h = wailsruntime.WindowGetSize(ctx)
+		}
+		winStateMu.Lock()
+		if !isMax && w >= 800 && w <= 7680 && h >= 550 && h <= 4320 {
+			if trackedWinW != w || trackedWinH != h {
+				trackedWinW = w
+				trackedWinH = h
+				winStateDirty = true
+				winLastChanged = time.Now()
+			}
+		}
+		if trackedWinMax != isMax {
+			trackedWinMax = isMax
+			winStateDirty = true
+			winLastChanged = time.Now()
+		}
+		winStateMu.Unlock()
+	}
+
+	winStateMu.Lock()
+	shouldSave := winStateDirty && (forceFlush || time.Since(winLastChanged) >= 500*time.Millisecond)
+	wToSave, hToSave, maxToSave := trackedWinW, trackedWinH, trackedWinMax
+	if shouldSave {
+		winStateDirty = false
+		if wToSave == savedWinW && hToSave == savedWinH && maxToSave == savedWinMax {
+			shouldSave = false
+		} else {
+			savedWinW, savedWinH, savedWinMax = wToSave, hToSave, maxToSave
+		}
+	}
+	winStateMu.Unlock()
+
+	if shouldSave {
+		app.SaveWindowState(wToSave, hToSave, maxToSave)
+	}
+}
 
 func markDomReady() {
 	domReady.Store(true)
@@ -66,6 +131,9 @@ func showMainWindowNow(ctx context.Context, navigateTo string) {
 	waitDomReadyOrTimeout(1500 * time.Millisecond)
 	wailsruntime.WindowUnminimise(ctx)
 	wailsruntime.WindowShow(ctx)
+	if restoreMaxOnFirstShow.CompareAndSwap(true, false) {
+		wailsruntime.WindowMaximise(ctx)
+	}
 	wailsruntime.WindowSetAlwaysOnTop(ctx, true)
 	wailsruntime.WindowSetAlwaysOnTop(ctx, false)
 	bringMainWindowToFront("mwPWDTT_windows")
@@ -111,7 +179,7 @@ func emitTrayEventAsync(ctx context.Context, eventName string) {
 	}()
 }
 
-func startTray(ctx context.Context) {
+func startTray(ctx context.Context, app *backend.App) {
 	startShowWindowWorker(ctx)
 
 	go systray.Run(func() {
@@ -254,7 +322,7 @@ func startTray(ctx context.Context) {
 			}
 		})
 
-		go hideMinimisedWindow(ctx)
+		go hideMinimisedWindow(ctx, app)
 	}, func() {
 		trayReady.Store(false)
 		backend.SetTrayStateHandler(nil)
@@ -265,7 +333,7 @@ func startTray(ctx context.Context) {
 	})
 }
 
-func hideMinimisedWindow(ctx context.Context) {
+func hideMinimisedWindow(ctx context.Context, app *backend.App) {
 	waitDomReadyOrTimeout(2000 * time.Millisecond)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
@@ -276,7 +344,9 @@ func hideMinimisedWindow(ctx context.Context) {
 		case <-ticker.C:
 			if trayReady.Load() && domReady.Load() && wailsruntime.WindowIsMinimised(ctx) {
 				wailsruntime.WindowHide(ctx)
+				continue
 			}
+			sampleAndMaybeSaveWindowState(ctx, app, false)
 		}
 	}
 }
@@ -300,14 +370,23 @@ func main() {
 	splitTunnel := splittunnel.NewService()
 	secondInstanceLaunch := make(chan struct{}, 1)
 
+	startHidden := app.ShouldStartHidden()
+	initW, initH, initMax := app.GetSavedWindowState(900, 600, 800, 550)
+	initWindowTracker(initW, initH, initMax, startHidden && initMax)
+	startState := options.Normal
+	if initMax && !startHidden {
+		startState = options.Maximised
+	}
+
 	err := wails.Run(&options.App{
-		Title:       "mwPWDTT_windows",
-		Width:       900,
-		Height:      600,
-		MinWidth:    800,
-		MinHeight:   550,
-		Frameless:   false,
-		StartHidden: app.ShouldStartHidden(),
+		Title:            "mwPWDTT_windows",
+		Width:            initW,
+		Height:           initH,
+		MinWidth:         800,
+		MinHeight:        550,
+		Frameless:        false,
+		StartHidden:      startHidden,
+		WindowStartState: startState,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
@@ -315,7 +394,7 @@ func main() {
 		OnStartup: func(ctx context.Context) {
 			app.Startup(ctx)
 			splitTunnel.Startup(ctx)
-			startTray(ctx)
+			startTray(ctx, app)
 			go func() {
 				for range secondInstanceLaunch {
 					requestShowMainWindow("")
@@ -325,7 +404,12 @@ func main() {
 		OnDomReady: func(ctx context.Context) {
 			markDomReady()
 		},
+		OnBeforeClose: func(ctx context.Context) (prevent bool) {
+			sampleAndMaybeSaveWindowState(ctx, app, true)
+			return false
+		},
 		OnShutdown: func(ctx context.Context) {
+			sampleAndMaybeSaveWindowState(ctx, app, true)
 			stopTray()
 			app.Shutdown(ctx)
 			splitTunnel.Shutdown(ctx)

@@ -113,3 +113,41 @@ func (a *App) SetStartMinimized(v bool) error {
 func (a *App) ShouldStartHidden() bool {
 	return a.store.LoadSettings().StartMinimized
 }
+
+// GetSavedWindowState returns the last persisted window width, height, and maximised state,
+// falling back to defaultW/defaultH and clamping to [minW..7680] x [minH..4320].
+func (a *App) GetSavedWindowState(defaultW, defaultH, minW, minH int) (width, height int, maximised bool) {
+	s := a.store.LoadSettings()
+	w := s.WindowWidth
+	h := s.WindowHeight
+	if w < minW || w > 7680 {
+		w = defaultW
+	}
+	if h < minH || h > 4320 {
+		h = defaultH
+	}
+	return w, h, s.WindowMaximised
+}
+
+// SaveWindowState persists the current window dimensions and maximised flag into config.json.
+func (a *App) SaveWindowState(width, height int, maximised bool) {
+	if a == nil || a.store == nil {
+		return
+	}
+	s := a.store.LoadSettings()
+	changed := false
+	if width >= 800 && width <= 7680 && height >= 550 && height <= 4320 {
+		if s.WindowWidth != width || s.WindowHeight != height {
+			s.WindowWidth = width
+			s.WindowHeight = height
+			changed = true
+		}
+	}
+	if s.WindowMaximised != maximised {
+		s.WindowMaximised = maximised
+		changed = true
+	}
+	if changed {
+		_ = a.store.SaveSettings(s)
+	}
+}

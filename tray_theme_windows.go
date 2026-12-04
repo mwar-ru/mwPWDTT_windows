@@ -15,6 +15,7 @@ var (
 	uxthemeDLL              = windows.NewLazySystemDLL("uxtheme.dll")
 	user32DLL               = windows.NewLazySystemDLL("user32.dll")
 	procFindWindowW         = user32DLL.NewProc("FindWindowW")
+	procIsWindowVisible     = user32DLL.NewProc("IsWindowVisible")
 	procShowWindowAsync     = user32DLL.NewProc("ShowWindowAsync")
 	procShowWindow          = user32DLL.NewProc("ShowWindow")
 	procIsIconic            = user32DLL.NewProc("IsIconic")
@@ -24,6 +25,19 @@ var (
 	procSwitchToThisWindow  = user32DLL.NewProc("SwitchToThisWindow")
 	procKeybdEvent          = user32DLL.NewProc("keybd_event")
 )
+
+func isMainWindowVisible(windowTitle string) bool {
+	titlePtr, err := syscall.UTF16PtrFromString(windowTitle)
+	if err != nil {
+		return false
+	}
+	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	if hwnd == 0 {
+		return false
+	}
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	return vis != 0
+}
 
 const (
 	swRestore      = 9

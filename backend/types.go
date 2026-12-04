@@ -99,15 +99,18 @@ type ProfileData struct {
 
 // AppSettings — настройки приложения, хранятся в ~/.config/pwdtt/config.json.
 type AppSettings struct {
-	AutoStart      bool   `json:"autoStart"`                // автозапуск при старте системы
-	ObfsMode       string `json:"obfsMode"`                 // audio/video
-	ObfsAccepted   bool   `json:"obfsAccepted"`             // пользователь принял предупреждение об обфускации
-	TurnTCP        bool   `json:"turnTcp"`                  // использовать TCP транспорт
-	ProxyMode      bool   `json:"proxyMode,omitempty"`      // локальный SOCKS5-прокси (для mihomo)
-	ProxyPort      int    `json:"proxyPort,omitempty"`      // порт SOCKS5
-	StartMinimized bool   `json:"startMinimized,omitempty"` // запускать свёрнутым в трей
-	ZapretDir      string `json:"zapretDir,omitempty"`      // кастомный путь к папке zapret
-	ZapretStrategy string `json:"zapretStrategy,omitempty"` // выбранная .bat стратегия zapret
+	AutoStart       bool   `json:"autoStart"`                 // автозапуск при старте системы
+	ObfsMode        string `json:"obfsMode"`                  // audio/video
+	ObfsAccepted    bool   `json:"obfsAccepted"`              // пользователь принял предупреждение об обфускации
+	TurnTCP         bool   `json:"turnTcp"`                   // использовать TCP транспорт
+	ProxyMode       bool   `json:"proxyMode,omitempty"`       // локальный SOCKS5-прокси (для mihomo)
+	ProxyPort       int    `json:"proxyPort,omitempty"`       // порт SOCKS5
+	StartMinimized  bool   `json:"startMinimized,omitempty"`  // запускать свёрнутым в трей
+	ZapretDir       string `json:"zapretDir,omitempty"`       // кастомный путь к папке zapret
+	ZapretStrategy  string `json:"zapretStrategy,omitempty"`  // выбранная .bat стратегия zapret
+	WindowWidth     int    `json:"windowWidth,omitempty"`     // сохранённая ширина окна
+	WindowHeight    int    `json:"windowHeight,omitempty"`    // сохранённая высота окна
+	WindowMaximised bool   `json:"windowMaximised,omitempty"` // было ли окно развёрнуто на весь экран
 }
 
 // TrayState — актуальное состояние приложения для синхронизации контекстного меню трея.
