@@ -12,11 +12,11 @@
 
 ## 2. Сборка pwdtt.exe на Windows
 
-    cd C:\AI-Builds\PWDTT\frontend
+    cd frontend
     npm ci
     npm run build
 
-    cd C:\AI-Builds\PWDTT
+    cd ..
     go build -tags production -ldflags="-H windowsgui -s -w" -o pwdtt.exe .
 
 Положите рядом с pwdtt.exe файлы WinDivert.dll, WinDivert64.sys и CHECKSUMS.sha256 (или оставьте их в third_party\windivert\).

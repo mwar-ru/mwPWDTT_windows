@@ -35,6 +35,24 @@ export interface ByeDPIStrategyPreset {
   args: string;
   usesSni: boolean;
   custom?: boolean;
+  synced?: boolean;
+}
+
+export interface ByeDPISNITestResult {
+  sni: string;
+  passedChecks: number;
+  totalChecks: number;
+  avgPingMs: number;
+  successRate: number;
+  best?: boolean;
+}
+
+export interface ByeDPISyncResult {
+  addedStrategies: number;
+  addedSnis?: string[];
+  totalStrategies: number;
+  totalSnis: number;
+  info: ByeDPIInfo;
 }
 
 export interface ByeDPIInfo {
@@ -84,6 +102,7 @@ export interface ZapretStrategySummary {
   avgPingMs: number;
   successRate: number;
   testedAt: string;
+  testedSni?: string;
   best?: boolean;
 }
 
@@ -91,6 +110,8 @@ export interface ZapretStrategyTestReport {
   strategy: string;
   summary: ZapretStrategySummary;
   targets: ZapretTargetCheckResult[];
+  testedSni?: string;
+  sniResults?: ByeDPISNITestResult[];
   error?: string;
 }
 
@@ -173,13 +194,15 @@ export function formatByeDPIStrategyLabel(
   summaries?: Record<string, ZapretStrategySummary>,
 ): string {
   const sniTag = preset.usesSni ? ' [SNI]' : '';
-  const base = `${preset.custom ? '✎ ' : ''}${preset.name}${sniTag}`;
+  const prefix = preset.custom ? '✎ ' : preset.synced ? '↻ ' : '';
+  const base = `${prefix}${preset.name}${sniTag}`;
   if (!summaries) return base;
   const sum = summaries[preset.id];
   if (!sum || sum.totalChecks <= 0) return base;
   const bestStar = sum.best ? '★ ' : '';
   const pingPart = sum.avgPingMs > 0 ? ` · ${sum.avgPingMs} мс` : '';
-  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}`;
+  const sniPart = sum.testedSni ? ` · SNI:${sum.testedSni}` : '';
+  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}${sniPart}`;
 }
 
 export interface AppSettings {

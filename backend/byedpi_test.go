@@ -208,3 +208,92 @@ func TestSocks5ServerHandlesHTTPConnect(t *testing.T) {
 	// Ensure context dialer works too
 	_ = context.Background()
 }
+
+func TestByeDPICustomSNIAddAndDelete(t *testing.T) {
+	s := AppSettings{
+		ByeDPISNI:        "my.custom-sni.org",
+		ByeDPICustomSNIs: []string{"my.custom-sni.org", "extra.domain.ru"},
+		ByeDPIRemovedSNIs: []string{
+			"ya.ru",
+		},
+	}
+
+	list := buildByeDPISNIList(s)
+	foundCustom := false
+	foundExtra := false
+	foundRemovedYa := false
+	for _, item := range list {
+		switch item {
+		case "my.custom-sni.org":
+			foundCustom = true
+		case "extra.domain.ru":
+			foundExtra = true
+		case "ya.ru":
+			foundRemovedYa = true
+		}
+	}
+	if !foundCustom || !foundExtra {
+		t.Fatalf("expected custom SNIs in list, got %v", list)
+	}
+	if foundRemovedYa {
+		t.Fatalf("expected removed default SNI ya.ru excluded from list, got %v", list)
+	}
+}
+
+func TestMergeByeByeDPIStrategiesAndSNIsAdditive(t *testing.T) {
+	s := AppSettings{
+		ByeDPICustomStrategies: []ByeDPICustomStrategy{
+			{
+				ID:   "user_keep",
+				Name: "User Keep Strategy",
+				Args: "-d2 -f-1 -a1",
+			},
+		},
+		ByeDPICustomSNIs: []string{"my-saved-sni.org"},
+	}
+
+	// Include one existing strategy from proxytest_strategies.list (with Linux -S and -At,r,s,c)
+	// and one brand-new strategy + explicit SNI domain
+	rawList := strings.Join([]string{
+		"-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -d1+sm -a1 -At,r,s,c -n {sni} -Qr -f1 -d1+sm -s2+sm -S -a1",
+		"-n {sni} -Qr -d4 -s9+s -f-77 -r3+s -a1 -At,r,s,c",
+		"-n new-recommended-sni.org -Qr -d5 -s11+s -a1",
+	}, "\n")
+
+	xmlSNIs := []string{"www.iana.org", "google.com", "www.google.com"}
+	addedStrats, addedSNIs := MergeByeByeDPIStrategiesAndSNIs(&s, rawList, xmlSNIs)
+
+	if addedStrats != 2 {
+		t.Fatalf("expected exactly 2 new strategies added (existing one deduplicated), got %d", addedStrats)
+	}
+	if len(s.ByeDPICustomStrategies) != 1 || s.ByeDPICustomStrategies[0].ID != "user_keep" {
+		t.Fatalf("expected user custom strategies untouched, got %+v", s.ByeDPICustomStrategies)
+	}
+	if len(addedSNIs) < 2 {
+		t.Fatalf("expected new recommended SNIs added (www.iana.org, google.com, new-recommended-sni.org), got %v", addedSNIs)
+	}
+
+	info := DiscoverByeDPI(s)
+	hasOldCustomSNI := false
+	hasNewIanaSNI := false
+	hasNewExplicitSNI := false
+	for _, item := range info.SNIPresets {
+		switch item {
+		case "my-saved-sni.org":
+			hasOldCustomSNI = true
+		case "www.iana.org":
+			hasNewIanaSNI = true
+		case "new-recommended-sni.org":
+			hasNewExplicitSNI = true
+		}
+	}
+	if !hasOldCustomSNI || !hasNewIanaSNI || !hasNewExplicitSNI {
+		t.Fatalf("expected old custom SNI preserved and new SNIs added, got %v", info.SNIPresets)
+	}
+
+	// Second run with the same payload must add 0 duplicates
+	addedStrats2, addedSNIs2 := MergeByeByeDPIStrategiesAndSNIs(&s, rawList, xmlSNIs)
+	if addedStrats2 != 0 || len(addedSNIs2) != 0 {
+		t.Fatalf("expected idempotent second sync (0, 0), got addedStrats=%d addedSNIs=%v", addedStrats2, addedSNIs2)
+	}
+}

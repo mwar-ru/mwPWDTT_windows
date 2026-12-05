@@ -350,10 +350,50 @@ var builtinByeDPIPresets = []rawByeDPIPreset{
 
 func normalizeByeDPISNI(sni string) string {
 	sni = strings.TrimSpace(sni)
+	sni = strings.Trim(sni, "\"'")
 	if sni == "" {
 		return DefaultByeDPISNI
 	}
 	return sni
+}
+
+func buildByeDPISNIList(s AppSettings) []string {
+	removed := make(map[string]bool, len(s.ByeDPIRemovedSNIs))
+	for _, r := range s.ByeDPIRemovedSNIs {
+		v := strings.ToLower(strings.TrimSpace(r))
+		if v != "" {
+			removed[v] = true
+		}
+	}
+
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		v := strings.TrimSpace(strings.Trim(raw, "\"'"))
+		if v == "" {
+			return
+		}
+		key := strings.ToLower(v)
+		if removed[key] || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
+
+	for _, preset := range defaultByeDPISNIPresets {
+		add(preset)
+	}
+	for _, custom := range s.ByeDPICustomSNIs {
+		add(custom)
+	}
+	if cur := strings.TrimSpace(s.ByeDPISNI); cur != "" {
+		add(cur)
+	}
+	if len(out) == 0 {
+		out = append(out, DefaultByeDPISNI)
+	}
+	return out
 }
 
 func resolveByeDPISystemProxySetting(s AppSettings) bool {
@@ -368,8 +408,45 @@ func strategyUsesSNI(args string) bool {
 	return strings.Contains(lower, "{sni}") || strings.Contains(lower, "%s") || strings.Contains(lower, "-n ") || strings.Contains(lower, "--fake-sni")
 }
 
-func buildByeDPIStrategyList(custom []ByeDPICustomStrategy) []ByeDPIStrategyPreset {
-	out := make([]ByeDPIStrategyPreset, 0, len(builtinByeDPIPresets)+len(custom))
+// normalizeByeDPIStrategyKey returns a canonical Windows-sanitized string with the {sni} placeholder
+// preserved, allowing exact deduplication when syncing strategies from romanvht/ByeByeDPI.
+func normalizeByeDPIStrategyKey(rawArgs string) string {
+	tokens := SanitizeByeDPIArgsForWindows(rawArgs, "{sni}")
+	return strings.ToLower(strings.Join(tokens, " "))
+}
+
+func describeSyncedByeDPIArgs(args string, num int) string {
+	var parts []string
+	if strategyUsesSNI(args) {
+		parts = append(parts, "Fake SNI ({sni})")
+	}
+	lower := strings.ToLower(args)
+	if strings.Contains(lower, "-o") || strings.Contains(lower, "--oob") {
+		parts = append(parts, "OOB")
+	}
+	if strings.Contains(lower, "-q") || strings.Contains(lower, "--disoob") {
+		parts = append(parts, "DisOOB")
+	}
+	if strings.Contains(lower, "-d") || strings.Contains(lower, "--disorder") {
+		parts = append(parts, "Disorder")
+	}
+	if strings.Contains(lower, "-s") || strings.Contains(lower, "--split") {
+		parts = append(parts, "Split")
+	}
+	if strings.Contains(lower, "-f") || strings.Contains(lower, "--fake") {
+		parts = append(parts, "Fake")
+	}
+	if strings.Contains(lower, "-r") || strings.Contains(lower, "--tlsrec") {
+		parts = append(parts, "TLSRec")
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "Custom Desync")
+	}
+	return fmt.Sprintf("BBDPI Sync #%02d · %s", num, strings.Join(parts, " + "))
+}
+
+func buildByeDPIStrategyList(custom, synced []ByeDPICustomStrategy) []ByeDPIStrategyPreset {
+	out := make([]ByeDPIStrategyPreset, 0, len(builtinByeDPIPresets)+len(custom)+len(synced))
 	for _, c := range custom {
 		id := strings.TrimSpace(c.ID)
 		name := strings.TrimSpace(c.Name)
@@ -395,6 +472,24 @@ func buildByeDPIStrategyList(custom []ByeDPICustomStrategy) []ByeDPIStrategyPres
 			Args:    p.Args,
 			UsesSNI: strategyUsesSNI(p.Args),
 			Custom:  false,
+		})
+	}
+	for _, sc := range synced {
+		id := strings.TrimSpace(sc.ID)
+		name := strings.TrimSpace(sc.Name)
+		args := strings.TrimSpace(sc.Args)
+		if id == "" || args == "" {
+			continue
+		}
+		if name == "" {
+			name = "BBDPI Sync · " + id
+		}
+		out = append(out, ByeDPIStrategyPreset{
+			ID:      id,
+			Name:    name,
+			Args:    args,
+			UsesSNI: strategyUsesSNI(args),
+			Synced:  true,
 		})
 	}
 	return out
@@ -607,8 +702,9 @@ func inspectByeDPISingleDir(dir string) (ciadpiPath string, ok bool) {
 // DiscoverByeDPI locates ciadpi.exe, reads installed version, and builds the combined list of strategies.
 func DiscoverByeDPI(s AppSettings) ByeDPIInfo {
 	customDir := strings.TrimSpace(s.ByeDPIDir)
-	strategies := buildByeDPIStrategyList(s.ByeDPICustomStrategies)
+	strategies := buildByeDPIStrategyList(s.ByeDPICustomStrategies, s.ByeDPISyncedStrategies)
 	chosen := pickByeDPIStrategy(strategies, s.ByeDPIStrategy)
+	sniPresets := buildByeDPISNIList(s)
 	sni := normalizeByeDPISNI(s.ByeDPISNI)
 	effectiveTokens := SanitizeByeDPIArgsForWindows(chosen.Args, sni)
 
@@ -620,7 +716,7 @@ func DiscoverByeDPI(s AppSettings) ByeDPIInfo {
 		SelectedArgs:       chosen.Args,
 		EffectiveArgs:      strings.Join(effectiveTokens, " "),
 		SNI:                sni,
-		SNIPresets:         append([]string(nil), defaultByeDPISNIPresets...),
+		SNIPresets:         sniPresets,
 		SystemProxy:        resolveByeDPISystemProxySetting(s),
 		RecommendedVersion: RecommendedByeDPIVersion,
 		ReleasesURL:        ByeDPIReleasesPageURL,

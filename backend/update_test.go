@@ -3,7 +3,9 @@ package backend
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIsNewer(t *testing.T) {
@@ -27,14 +29,16 @@ func TestIsNewer(t *testing.T) {
 	}
 }
 
-func TestCheckUpdateWebRedirectFallbackOnAPI403(t *testing.T) {
+func TestCheckUpdateUsesWebRedirectPrimaryWithoutAPICall(t *testing.T) {
+	var apiHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/latest":
-			w.WriteHeader(http.StatusForbidden) // simulate GitHub API 403 rate limit
+			apiHits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
 		case "/web/latest":
-			w.Header().Set("Location", "https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/v1.6.0-st.19")
+			w.Header().Set("Location", "https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/v1.6.0-st.23")
 			w.WriteHeader(http.StatusFound)
 		default:
 			http.NotFound(w, r)
@@ -51,17 +55,48 @@ func TestCheckUpdateWebRedirectFallbackOnAPI403(t *testing.T) {
 		githubWebLatestRedirectURL = oldWeb
 	}()
 
-	info, err := CheckUpdate("1.6.0-st.18")
+	info, err := CheckUpdate("1.6.0-st.22")
 	if err != nil {
-		t.Fatalf("CheckUpdate fallback failed: %v", err)
+		t.Fatalf("CheckUpdate primary redirect failed: %v", err)
 	}
-	if !info.Available || info.Version != "1.6.0-st.19" {
-		t.Fatalf("expected available update 1.6.0-st.19, got %+v", info)
+	if apiHits.Load() != 0 {
+		t.Fatalf("expected 0 API hits when web redirect succeeds, got %d", apiHits.Load())
 	}
-	if info.AssetName != "mwPWDTT_windows-amd64-v1.6.0-st.19.zip" {
+	if !info.Available || info.Version != "1.6.0-st.23" {
+		t.Fatalf("expected available update 1.6.0-st.23, got %+v", info)
+	}
+	if info.AssetName != "mwPWDTT_windows-amd64-v1.6.0-st.23.zip" {
 		t.Fatalf("unexpected AssetName: %q", info.AssetName)
 	}
 	if info.ChecksumsURL == "" {
 		t.Fatalf("expected ChecksumsURL to be populated")
+	}
+}
+
+func TestFetchReleaseViaAPICachesETagAndHandles304(t *testing.T) {
+	updateAPICacheMu.Lock()
+	updateAPICachedETag = ""
+	updateAPICachedRel = nil
+	updateAPIRateLimitEnd = time.Time{}
+	updateAPICacheMu.Unlock()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v23-etag"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v23-etag"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"tag_name":"v1.6.0-st.23","html_url":"https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/v1.6.0-st.23","body":"notes","assets":[]}`))
+	}))
+	defer srv.Close()
+
+	rel1, err := fetchReleaseViaAPI(srv.URL, false)
+	if err != nil || rel1.TagName != "v1.6.0-st.23" {
+		t.Fatalf("first fetch failed: %v, %+v", err, rel1)
+	}
+	rel2, err := fetchReleaseViaAPI(srv.URL, false)
+	if err != nil || rel2.TagName != "v1.6.0-st.23" {
+		t.Fatalf("cached 304 fetch failed: %v, %+v", err, rel2)
 	}
 }

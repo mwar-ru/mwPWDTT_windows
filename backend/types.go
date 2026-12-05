@@ -53,6 +53,26 @@ type ByeDPIStrategyPreset struct {
 	Args    string `json:"args"`
 	UsesSNI bool   `json:"usesSni"`
 	Custom  bool   `json:"custom,omitempty"`
+	Synced  bool   `json:"synced,omitempty"`
+}
+
+// ByeDPISNITestResult — результат проверки одного Fake SNI на конкретной стратегии ByeDPI.
+type ByeDPISNITestResult struct {
+	SNI          string `json:"sni"`
+	PassedChecks int    `json:"passedChecks"`
+	TotalChecks  int    `json:"totalChecks"`
+	AvgPingMs    int    `json:"avgPingMs"`
+	SuccessRate  int    `json:"successRate"`
+	Best         bool   `json:"best,omitempty"`
+}
+
+// ByeDPISyncResult — результат ручной синхронизации стратегий и рекомендуемых SNI с репозиторием romanvht/ByeByeDPI.
+type ByeDPISyncResult struct {
+	AddedStrategies int        `json:"addedStrategies"`
+	AddedSNIs       []string   `json:"addedSnis"`
+	TotalStrategies int        `json:"totalStrategies"`
+	TotalSNIs       int        `json:"totalSnis"`
+	Info            ByeDPIInfo `json:"info"`
 }
 
 // ByeDPIInfo — состояние папки ByeDPI (ciadpi.exe), версий, списка стратегий и SNI.
@@ -105,15 +125,18 @@ type ZapretStrategySummary struct {
 	AvgPingMs    int    `json:"avgPingMs"`
 	SuccessRate  int    `json:"successRate"` // 0..100
 	TestedAt     string `json:"testedAt"`
+	TestedSNI    string `json:"testedSni,omitempty"`
 	Best         bool   `json:"best,omitempty"`
 }
 
 // ZapretStrategyTestReport — полный отчёт тестирования одной стратегии Zapret / ByeDPI.
 type ZapretStrategyTestReport struct {
-	Strategy string                    `json:"strategy"`
-	Summary  ZapretStrategySummary     `json:"summary"`
-	Targets  []ZapretTargetCheckResult `json:"targets"`
-	Error    string                    `json:"error,omitempty"`
+	Strategy   string                    `json:"strategy"`
+	Summary    ZapretStrategySummary     `json:"summary"`
+	Targets    []ZapretTargetCheckResult `json:"targets"`
+	TestedSNI  string                    `json:"testedSni,omitempty"`
+	SNIResults []ByeDPISNITestResult     `json:"sniResults,omitempty"`
+	Error      string                    `json:"error,omitempty"`
 }
 
 // ZapretTestProgress — событие прогресса тестирования стратегий.
@@ -153,7 +176,10 @@ type AppSettings struct {
 	ByeDPIDir              string                 `json:"byedpiDir,omitempty"`              // кастомный путь к папке byedpi (ciadpi.exe)
 	ByeDPIStrategy         string                 `json:"byedpiStrategy,omitempty"`         // ID выбранной стратегии ByeDPI
 	ByeDPISNI              string                 `json:"byedpiSni,omitempty"`              // выбранный SNI для {sni} в ByeDPI
+	ByeDPICustomSNIs       []string               `json:"byedpiCustomSnis,omitempty"`       // добавленные пользователем и синхронизированные SNI
+	ByeDPIRemovedSNIs      []string               `json:"byedpiRemovedSnis,omitempty"`      // скрытые/удалённые из списка дефолтные SNI
 	ByeDPICustomStrategies []ByeDPICustomStrategy `json:"byedpiCustomStrategies,omitempty"` // пользовательские стратегии ByeDPI
+	ByeDPISyncedStrategies []ByeDPICustomStrategy `json:"byedpiSyncedStrategies,omitempty"` // синхронизированные из ByeByeDPI новые стратегии
 	ByeDPISystemProxy      *bool                  `json:"byedpiSystemProxy,omitempty"`      // системный прокси Windows в обычном режиме (по умолчанию true)
 	WindowWidth            int                    `json:"windowWidth,omitempty"`            // сохранённая ширина окна
 	WindowHeight           int                    `json:"windowHeight,omitempty"`           // сохранённая высота окна

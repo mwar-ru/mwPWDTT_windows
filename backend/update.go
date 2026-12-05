@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +18,11 @@ var (
 	githubLatestReleaseURL     = "https://api.github.com/repos/mwar-ru/mwPWDTT_windows/releases/latest"
 	githubWebLatestRedirectURL = "https://github.com/mwar-ru/mwPWDTT_windows/releases/latest"
 	githubRawReleaseNotesFmt   = "https://raw.githubusercontent.com/mwar-ru/mwPWDTT_windows/%s/RELEASE_NOTES.md"
+
+	updateAPICacheMu      sync.Mutex
+	updateAPICachedETag   string
+	updateAPICachedRel    *githubReleasePayload
+	updateAPIRateLimitEnd time.Time
 )
 
 type UpdateInfo struct {
@@ -65,6 +71,19 @@ type githubReleasePayload struct {
 }
 
 func fetchReleaseViaAPI(apiURL string, usePhysical bool) (*githubReleasePayload, error) {
+	updateAPICacheMu.Lock()
+	etag := updateAPICachedETag
+	cachedRel := updateAPICachedRel
+	rateLimitEnd := updateAPIRateLimitEnd
+	updateAPICacheMu.Unlock()
+
+	if !rateLimitEnd.IsZero() && time.Now().Before(rateLimitEnd) {
+		if cachedRel != nil {
+			return cachedRel, nil
+		}
+		return nil, fmt.Errorf("github api rate-limited until %s", rateLimitEnd.Format(time.RFC3339))
+	}
+
 	client := newResilientHTTPClient(8*time.Second, usePhysical, true)
 	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 	if err != nil {
@@ -72,12 +91,42 @@ func fetchReleaseViaAPI(apiURL string, usePhysical bool) (*githubReleasePayload,
 	}
 	req.Header.Set("User-Agent", "mwPWDTT_windows")
 	req.Header.Set("Accept", "application/vnd.github+json")
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("network error: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified && cachedRel != nil {
+		return cachedRel, nil
+	}
+
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		var backoff time.Time
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if sec, convErr := strconv.Atoi(ra); convErr == nil && sec > 0 {
+				backoff = time.Now().Add(time.Duration(sec) * time.Second)
+			}
+		}
+		if backoff.IsZero() {
+			if reset := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); reset != "" {
+				if ts, convErr := strconv.ParseInt(reset, 10, 64); convErr == nil && ts > time.Now().Unix() {
+					backoff = time.Unix(ts, 0)
+				}
+			}
+		}
+		if backoff.IsZero() {
+			backoff = time.Now().Add(15 * time.Minute)
+		}
+		updateAPICacheMu.Lock()
+		updateAPIRateLimitEnd = backoff
+		updateAPICacheMu.Unlock()
+		return nil, fmt.Errorf("github api status: %d", resp.StatusCode)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("github api status: %d", resp.StatusCode)
@@ -95,11 +144,20 @@ func fetchReleaseViaAPI(apiURL string, usePhysical bool) (*githubReleasePayload,
 	if strings.TrimSpace(release.TagName) == "" {
 		return nil, fmt.Errorf("empty release tag_name")
 	}
+
+	if newETag := strings.TrimSpace(resp.Header.Get("ETag")); newETag != "" {
+		updateAPICacheMu.Lock()
+		updateAPICachedETag = newETag
+		updateAPICachedRel = &release
+		updateAPIRateLimitEnd = time.Time{}
+		updateAPICacheMu.Unlock()
+	}
+
 	return &release, nil
 }
 
 // fetchReleaseViaWebRedirect resolves the latest release tag via github.com/.../releases/latest
-// 302 redirect, avoiding the 60 req/hr unauthenticated rate limit on api.github.com.
+// 302 redirect, consuming zero unauthenticated REST API quota (60 req/hr limit).
 func fetchReleaseViaWebRedirect(webLatestURL string, usePhysical bool) (*githubReleasePayload, error) {
 	client := newResilientHTTPClient(8*time.Second, usePhysical, false)
 	req, err := http.NewRequest(http.MethodGet, webLatestURL, nil)
@@ -178,8 +236,9 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 	var release *githubReleasePayload
 	var lastErr error
 
+	// Primary path: github.com/.../releases/latest 302 redirect (0 GitHub REST API quota used).
 	for _, phys := range []bool{false, true} {
-		rel, err := fetchReleaseViaAPI(githubLatestReleaseURL, phys)
+		rel, err := fetchReleaseViaWebRedirect(githubWebLatestRedirectURL, phys)
 		if err == nil {
 			release = rel
 			break
@@ -187,13 +246,15 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 		lastErr = err
 	}
 
+	// Secondary fallback: api.github.com with ETag/If-None-Match caching and 403/429 backoff.
 	if release == nil {
 		for _, phys := range []bool{false, true} {
-			rel, err := fetchReleaseViaWebRedirect(githubWebLatestRedirectURL, phys)
+			rel, err := fetchReleaseViaAPI(githubLatestReleaseURL, phys)
 			if err == nil {
 				release = rel
 				break
 			}
+			lastErr = err
 		}
 	}
 

@@ -1,29 +1,31 @@
-name: Release
+name: Build & Release
 
 on:
   push:
+    branches: ['main']
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release-windows:
-    name: Build & Draft Windows Release
+  build-windows:
+    name: Build, Test & Release (Windows amd64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
-      - name: Frontend install & test
+      - name: Frontend install, test & build
         working-directory: frontend
         run: |
           npm ci
@@ -63,7 +65,8 @@ jobs:
       - name: Package release zip & SHA256SUMS.txt
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $refType = "${{ github.ref_type }}"
+          $tag = if ($refType -eq "tag") { "${{ github.ref_name }}" } else { "dev-$("${{ github.sha }}".Substring(0, 7))" }
           $outDir = "release-out"
           $stage = "$outDir\_stage"
           $zipName = "mwPWDTT_windows-amd64-$tag.zip"
@@ -78,8 +81,18 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$outDir\SHA256SUMS.txt"), "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
           Get-Content "$outDir\SHA256SUMS.txt"
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mwPWDTT_windows-${{ github.ref_name }}
+          path: |
+            release-out/*.zip
+            release-out/SHA256SUMS.txt
+            build/bin/mwPWDTT_windows.exe
+          retention-days: 7
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
         with:
           draft: false
           body_path: RELEASE_NOTES.md

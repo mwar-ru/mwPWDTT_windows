@@ -36,6 +36,9 @@ desktop.ini
 .env
 .env.*
 *.local
+*.keystore
+*.jks
+*secrets-backup*.txt
 
 # Logs
 *.log

@@ -24,6 +24,8 @@ import {
   IconPlus,
   IconTrash,
   IconPencil,
+  IconX,
+  IconCloudDownload,
 } from '@tabler/icons-react';
 import appIcon from '../assets/app-icon.png';
 import { settingsStore } from '../lib/store';
@@ -31,6 +33,7 @@ import type {
   AppSettings,
   ByeDPIInfo,
   ByeDPIStrategyPreset,
+  ByeDPISyncResult,
   ZapretInfo,
   ZapretStrategySummary,
   ZapretStrategyTestReport,
@@ -121,11 +124,16 @@ type WailsAppExt = {
   SetByeDPIConfig?: (customDir: string, strategy: string, sni: string, systemProxy: boolean) => Promise<ByeDPIInfo>;
   SaveByeDPICustomStrategy?: (id: string, name: string, args: string) => Promise<ByeDPIInfo>;
   DeleteByeDPICustomStrategy?: (id: string) => Promise<ByeDPIInfo>;
+  AddByeDPISNI?: (sni: string) => Promise<ByeDPIInfo>;
+  DeleteByeDPISNI?: (sni: string) => Promise<ByeDPIInfo>;
+  SyncByeDPIWithByeByeDPI?: () => Promise<ByeDPISyncResult>;
   PickByeDPIDirDialog?: () => Promise<string>;
   GetByeDPITestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
   GetByeDPITestReports?: () => Promise<Record<string, ZapretStrategyTestReport>>;
   TestByeDPIStrategy?: (strategyId: string) => Promise<ZapretStrategyTestReport>;
+  TestByeDPIStrategyWithSNIs?: (strategyId: string, snis: string[], forceSni: boolean) => Promise<ZapretStrategyTestReport>;
   TestAllByeDPIStrategies?: () => Promise<ZapretStrategyTestReport[]>;
+  TestAllByeDPIStrategiesWithSNIs?: (snis: string[]) => Promise<ZapretStrategyTestReport[]>;
   StopByeDPITests?: () => Promise<void>;
 };
 
@@ -198,7 +206,11 @@ export default function ForkSettings() {
   const [byedpiInfo, setByeDPIInfo] = useState<ByeDPIInfo | null>(null);
   const [checkingByeDPIVer, setCheckingByeDPIVer] = useState(false);
   const [updatingByeDPI, setUpdatingByeDPI] = useState(false);
-  const [sniInput, setSniInput] = useState<string>(() => settingsStore.get().byedpiSni || 'www.google.com');
+  const [syncingByeByeDPI, setSyncingByeByeDPI] = useState(false);
+  const [lastByeDPISyncNote, setLastByeDPISyncNote] = useState<string>('');
+  const [sniInput, setSniInput] = useState<string>('');
+  const [byedpiTestMultiSni, setByeDPITestMultiSni] = useState<boolean>(true);
+  const [byedpiTestSnis, setByeDPITestSnis] = useState<string[]>(FALLBACK_SNI_PRESETS);
   const [customEditorOpen, setCustomEditorOpen] = useState(false);
   const [editingCustomId, setEditingCustomId] = useState<string>('');
   const [customNameInput, setCustomNameInput] = useState<string>('');
@@ -315,7 +327,12 @@ export default function ForkSettings() {
           latestVersion: prev?.latestVersion || localInfo.latestVersion,
           updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
         }));
-        if (localInfo.sni) setSniInput(localInfo.sni);
+        if (localInfo.sniPresets && localInfo.sniPresets.length > 0) {
+          setByeDPITestSnis(prev => {
+            const valid = prev.filter(x => localInfo.sniPresets.includes(x));
+            return valid.length > 0 ? valid : localInfo.sniPresets;
+          });
+        }
       }
       void refreshByeDPISummaries();
       if (checkRemote && ext?.CheckByeDPIUpdate) {
@@ -746,28 +763,173 @@ export default function ForkSettings() {
     }
   };
 
-  const handleSelectByeDPIStrategy = async (stratId: string) => {
+  const handleSelectByeDPIStrategy = async (stratId: string, overrideSni?: string) => {
+    const sumSni = overrideSni || byedpiSummaries[stratId]?.testedSni;
+    const nextSni = sumSni || settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
     await saveByeDPIConfig(
       settings.byedpiDir || '',
       stratId,
-      settings.byedpiSni || byedpiInfo?.sni || 'www.google.com',
+      nextSni,
       settings.byedpiSystemProxy !== false,
     );
     const list = byedpiInfo?.strategies || FALLBACK_BYEDPI_PRESETS;
     const found = list.find(s => s.id === stratId);
-    toastStore.show(`Стратегия ByeDPI: ${found?.name || stratId}`, 2500);
+    toastStore.show(
+      sumSni
+        ? `Стратегия ByeDPI: ${found?.name || stratId} (SNI: ${nextSni})`
+        : `Стратегия ByeDPI: ${found?.name || stratId}`,
+      2500,
+    );
   };
 
   const handleApplyByeDPISni = async (nextSni: string) => {
-    const clean = nextSni.trim() || 'www.google.com';
-    setSniInput(clean);
+    const clean = nextSni.trim().replace(/^["']+|["']+$/g, '') || 'www.google.com';
     await saveByeDPIConfig(
       settings.byedpiDir || '',
       settings.byedpiStrategy || byedpiInfo?.selected || 'win_default',
       clean,
       settings.byedpiSystemProxy !== false,
     );
-    toastStore.show(`Fake SNI для ByeDPI установлен: ${clean}`, 2500);
+    toastStore.show(`Fake SNI для ByeDPI выбран: ${clean}`, 2500);
+  };
+
+  const handleAddByeDPISniToList = async (rawSni: string) => {
+    const clean = rawSni.trim().replace(/^["']+|["']+$/g, '');
+    if (!clean) {
+      toastStore.show('Введите домен SNI (например: gosuslugi.ru или ???.google.com)', 3000);
+      return;
+    }
+    setSniInput('');
+    update('byedpiSni', clean);
+    const ext = getAppExt();
+    if (ext?.AddByeDPISNI) {
+      try {
+        const updated = await ext.AddByeDPISNI(clean);
+        setByeDPIInfo(prev => ({
+          ...updated,
+          latestVersion: prev?.latestVersion || updated.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? updated.updateAvailable,
+        }));
+        setByeDPITestSnis(prev => (prev.includes(clean) ? prev : [...prev, clean]));
+        window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+        toastStore.show(`SNI «${clean}» добавлен в список и выбран`, 2800);
+        return;
+      } catch (e) {
+        toastStore.show(`Ошибка добавления SNI: ${String(e)}`, 3500);
+        return;
+      }
+    }
+    // Fallback outside Wails
+    setByeDPIInfo(prev => {
+      const list = prev?.sniPresets || FALLBACK_SNI_PRESETS;
+      const nextList = list.includes(clean) ? list : [...list, clean];
+      return prev ? { ...prev, sni: clean, sniPresets: nextList } : prev;
+    });
+    setByeDPITestSnis(prev => (prev.includes(clean) ? prev : [...prev, clean]));
+    toastStore.show(`SNI «${clean}» добавлен в список и выбран`, 2800);
+  };
+
+  const handleDeleteByeDPISniFromList = async (targetSni: string) => {
+    const currentList =
+      byedpiInfo?.sniPresets && byedpiInfo.sniPresets.length > 0
+        ? byedpiInfo.sniPresets
+        : FALLBACK_SNI_PRESETS;
+    if (currentList.length <= 1) {
+      toastStore.show('В списке должен оставаться хотя бы один SNI', 3000);
+      return;
+    }
+    const ext = getAppExt();
+    if (ext?.DeleteByeDPISNI) {
+      try {
+        const updated = await ext.DeleteByeDPISNI(targetSni);
+        setByeDPIInfo(prev => ({
+          ...updated,
+          latestVersion: prev?.latestVersion || updated.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? updated.updateAvailable,
+        }));
+        if (updated.sni) {
+          update('byedpiSni', updated.sni);
+        }
+        setByeDPITestSnis(prev => {
+          const filtered = prev.filter(x => x !== targetSni);
+          return filtered.length > 0 ? filtered : updated.sniPresets || FALLBACK_SNI_PRESETS;
+        });
+        window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+        toastStore.show(`SNI «${targetSni}» удалён из списка`, 2500);
+        return;
+      } catch (e) {
+        toastStore.show(`Ошибка удаления SNI: ${String(e)}`, 3500);
+        return;
+      }
+    }
+    const nextList = currentList.filter(x => x !== targetSni);
+    const nextActive = (settings.byedpiSni || 'www.google.com') === targetSni ? nextList[0] : settings.byedpiSni;
+    if (nextActive) update('byedpiSni', nextActive);
+    setByeDPIInfo(prev => (prev ? { ...prev, sni: nextActive || 'www.google.com', sniPresets: nextList } : prev));
+    setByeDPITestSnis(prev => {
+      const filtered = prev.filter(x => x !== targetSni);
+      return filtered.length > 0 ? filtered : nextList;
+    });
+    toastStore.show(`SNI «${targetSni}» удалён из списка`, 2500);
+  };
+
+  const handleSyncByeDPIWithByeByeDPI = async () => {
+    if (syncingByeByeDPI) return;
+    const ext = getAppExt();
+    if (!ext?.SyncByeDPIWithByeByeDPI) {
+      toastStore.show('Синхронизация с GitHub доступна в Windows-сборке', 3000);
+      return;
+    }
+    setSyncingByeByeDPI(true);
+    toastStore.show('Синхронизация стратегий и рекомендуемых SNI с romanvht/ByeByeDPI (GitHub)...', 3000);
+    try {
+      const res = await ext.SyncByeDPIWithByeByeDPI();
+      if (res?.info) {
+        setByeDPIInfo(prev => ({
+          ...res.info,
+          latestVersion: prev?.latestVersion || res.info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? res.info.updateAvailable,
+        }));
+      }
+      if (res?.addedSnis && res.addedSnis.length > 0) {
+        setByeDPITestSnis(prev => Array.from(new Set([...prev, ...(res.addedSnis || [])])));
+      }
+      const addedStrats = res?.addedStrategies ?? 0;
+      const addedSnisCount = res?.addedSnis?.length ?? 0;
+      const note =
+        addedStrats === 0 && addedSnisCount === 0
+          ? `Список уже актуален: все стратегии (${res.totalStrategies}) и SNI (${res.totalSnis}) из ByeByeDPI присутствуют.`
+          : `Добавлено новых стратегий: +${addedStrats}, новых SNI: +${addedSnisCount}${
+              addedSnisCount > 0 ? ` (${(res.addedSnis || []).join(', ')})` : ''
+            }. Старые стратегии и SNI сохранены.`;
+      setLastByeDPISyncNote(note);
+      window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+      toastStore.show(note, 4500);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка синхронизации с ByeByeDPI: ${msg}`, 4500);
+    } finally {
+      setSyncingByeByeDPI(false);
+    }
+  };
+
+  const toggleByeDPITestSni = (sni: string) => {
+    setByeDPITestSnis(prev => {
+      if (prev.includes(sni)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter(x => x !== sni);
+      }
+      return [...prev, sni];
+    });
+  };
+
+  const getCandidateTestSnis = (): string[] => {
+    const curSni = settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
+    if (!byedpiTestMultiSni) {
+      return [curSni];
+    }
+    const list = byedpiTestSnis.length > 0 ? byedpiTestSnis : [curSni];
+    return [curSni, ...list.filter(x => x !== curSni)];
   };
 
   const handleOpenNewCustomStrategy = (cloneCurrent = false) => {
@@ -837,22 +999,32 @@ export default function ForkSettings() {
     }
   };
 
-  const handleTestCurrentByeDPI = async () => {
+  const handleTestCurrentByeDPI = async (forceAllSnis = false) => {
     if (testingByeDPI || updatingByeDPI) return;
     const ext = getAppExt();
-    if (!ext?.TestByeDPIStrategy) {
+    if (!ext?.TestByeDPIStrategyWithSNIs && !ext?.TestByeDPIStrategy) {
       toastStore.show('Тестирование стратегий ByeDPI доступно в Windows-сборке', 3000);
       return;
     }
     const stratId = settings.byedpiStrategy || byedpiInfo?.selected || 'win_default';
+    const candidateSnis = forceAllSnis
+      ? byedpiTestSnis.length > 0
+        ? byedpiTestSnis
+        : byedpiInfo?.sniPresets || FALLBACK_SNI_PRESETS
+      : getCandidateTestSnis();
     setTestingByeDPI(true);
     try {
-      const rep = await ext.TestByeDPIStrategy(stratId);
+      const rep = ext.TestByeDPIStrategyWithSNIs
+        ? await ext.TestByeDPIStrategyWithSNIs(stratId, candidateSnis, forceAllSnis)
+        : await ext.TestByeDPIStrategy!(stratId);
       setByeDPIReports(prev => ({ ...prev, [rep.strategy]: rep }));
       setActiveByeDPIReport(rep);
       await refreshByeDPISummaries();
+      if (rep.testedSni && rep.summary.passedChecks > 0) {
+        await handleApplyByeDPISni(rep.testedSni);
+      }
       toastStore.show(
-        `Тест ByeDPI (${stratId}): успешно ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ср. пинг ${rep.summary.avgPingMs} мс`,
+        `Тест ByeDPI (${stratId}${rep.testedSni ? `, лучший SNI: ${rep.testedSni}` : ''}): ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ${rep.summary.avgPingMs} мс`,
         4000,
       );
     } catch (e) {
@@ -866,14 +1038,22 @@ export default function ForkSettings() {
   const handleTestAllByeDPI = async () => {
     if (testingByeDPI || updatingByeDPI) return;
     const ext = getAppExt();
-    if (!ext?.TestAllByeDPIStrategies) {
+    if (!ext?.TestAllByeDPIStrategiesWithSNIs && !ext?.TestAllByeDPIStrategies) {
       toastStore.show('Тестирование стратегий ByeDPI доступно в Windows-сборке', 3000);
       return;
     }
+    const candidateSnis = getCandidateTestSnis();
     setTestingByeDPI(true);
-    toastStore.show('Запущено тестирование всех стратегий ByeDPI...', 3500);
+    toastStore.show(
+      candidateSnis.length > 1
+        ? `Запущено тестирование всех стратегий ByeDPI с перебором ${candidateSnis.length} SNI...`
+        : 'Запущено тестирование всех стратегий ByeDPI...',
+      3500,
+    );
     try {
-      const reps = await ext.TestAllByeDPIStrategies();
+      const reps = ext.TestAllByeDPIStrategiesWithSNIs
+        ? await ext.TestAllByeDPIStrategiesWithSNIs(candidateSnis)
+        : await ext.TestAllByeDPIStrategies!();
       if (reps && reps.length > 0) {
         setByeDPIReports(prev => {
           const next = { ...prev };
@@ -888,7 +1068,9 @@ export default function ForkSettings() {
         const bestName =
           (byedpiInfo?.strategies || []).find(s => s.id === best.strategy)?.name || best.strategy;
         toastStore.show(
-          `Тестирование ByeDPI завершено. Лучшая: ${bestName} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс)`,
+          `Тестирование ByeDPI завершено. Лучшая: ${bestName} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс${
+            best.testedSni ? `, SNI: ${best.testedSni}` : ''
+          })`,
           4500,
         );
       }
@@ -2136,50 +2318,73 @@ export default function ForkSettings() {
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <div>
-                <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span>Домен Fake SNI (-n {'{sni}'} / --fake-sni)</span>
                   <span className="fs-badge" style={{ color: '#10b981', background: 'rgba(16, 185, 129, 0.14)', borderColor: 'rgba(16, 185, 129, 0.35)' }}>
                     {currentByeDPISni}
                   </span>
+                  <span style={{ fontSize: 11, opacity: 0.7 }}>
+                    в списке: {byedpiSniPresets.length}
+                  </span>
                 </div>
                 <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                  Подставляется вместо <code>{'{sni}'}</code> во все стратегии с Fake-пакетами (помечены тегом <code>[SNI]</code>). Поддерживаются шаблоны генерации ciadpi: <code>?</code> — случ. буква, <code>#</code> — цифра, <code>*</code> — буква/цифра.
+                  Подставляется вместо <code>{'{sni}'}</code> во все стратегии с Fake-пакетами (<code>[SNI]</code>). Добавленный домен сохраняется в список (можно удалить кнопкой <code>×</code>). Поддерживаются шаблоны ciadpi: <code>?</code>, <code>#</code>, <code>*</code>.
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <input
                   type="text"
                   className="fs-text-input"
-                  style={{ width: 190 }}
-                  placeholder="www.google.com"
+                  style={{ width: 205 }}
+                  placeholder="Новый SNI (напр. www.iana.org)"
                   value={sniInput}
                   onChange={e => setSniInput(e.target.value)}
                   onKeyDown={e => {
-                    if (e.key === 'Enter') void handleApplyByeDPISni(sniInput);
+                    if (e.key === 'Enter') void handleAddByeDPISniToList(sniInput);
                   }}
                 />
                 <button
                   type="button"
                   className="fs-btn"
-                  onClick={() => void handleApplyByeDPISni(sniInput)}
+                  onClick={() => void handleAddByeDPISniToList(sniInput)}
+                  style={{ background: 'rgba(16, 185, 129, 0.14)', borderColor: 'rgba(16, 185, 129, 0.42)' }}
                 >
-                  Применить SNI
+                  <IconPlus size={14} />
+                  Добавить SNI
                 </button>
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {byedpiSniPresets.map(presetSni => (
-                <button
-                  key={presetSni}
-                  type="button"
-                  className={`fs-sni-pill${currentByeDPISni === presetSni ? ' fs-sni-pill--active' : ''}`}
-                  onClick={() => void handleApplyByeDPISni(presetSni)}
-                >
-                  {presetSni}
-                </button>
-              ))}
+              {byedpiSniPresets.map(presetSni => {
+                const isActive = currentByeDPISni.toLowerCase() === presetSni.toLowerCase();
+                return (
+                  <div
+                    key={presetSni}
+                    className={`fs-sni-chip${isActive ? ' fs-sni-chip--active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="fs-sni-chip-btn"
+                      onClick={() => void handleApplyByeDPISni(presetSni)}
+                      title={`Выбрать ${presetSni} в качестве текущего Fake SNI`}
+                    >
+                      {presetSni}
+                    </button>
+                    <button
+                      type="button"
+                      className="fs-sni-chip-del"
+                      disabled={byedpiSniPresets.length <= 1}
+                      onClick={() => void handleDeleteByeDPISniFromList(presetSni)}
+                      title={`Удалить ${presetSni} из списка SNI`}
+                      aria-label={`Удалить SNI ${presetSni}`}
+                    >
+                      <IconX size={12} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -2269,6 +2474,20 @@ export default function ForkSettings() {
                 <IconCopy size={14} />
                 Клонировать текущую в свою
               </button>
+              <button
+                type="button"
+                className="fs-btn"
+                disabled={syncingByeByeDPI || testingByeDPI}
+                onClick={() => void handleSyncByeDPIWithByeByeDPI()}
+                title="Загрузить актуальный список стратегий и рекомендуемых SNI из romanvht/ByeByeDPI на GitHub (только добавляет недостающие, не удаляя старые)"
+                style={{
+                  background: 'rgba(59, 130, 246, 0.12)',
+                  borderColor: 'rgba(59, 130, 246, 0.38)',
+                }}
+              >
+                <IconCloudDownload size={14} className={syncingByeByeDPI ? 'fs-spin' : undefined} />
+                {syncingByeByeDPI ? 'Синхронизация...' : 'Синхронизировать с ByeByeDPI'}
+              </button>
               {currentByeDPIPreset?.custom && (
                 <>
                   <button
@@ -2291,6 +2510,21 @@ export default function ForkSettings() {
                 </>
               )}
             </div>
+
+            {lastByeDPISyncNote && (
+              <div
+                style={{
+                  fontSize: 11.5,
+                  padding: '6px 10px',
+                  borderRadius: 8,
+                  background: 'rgba(59, 130, 246, 0.1)',
+                  border: '1px solid rgba(59, 130, 246, 0.28)',
+                  color: 'var(--text-2)',
+                }}
+              >
+                {lastByeDPISyncNote}
+              </div>
+            )}
 
             {customEditorOpen && (
               <div
@@ -2391,12 +2625,12 @@ export default function ForkSettings() {
                       }}
                     >
                       <IconTrophy size={12} />
-                      Лучшая: {byedpiNameById(bestByeDPISummary.strategy).split('·')[0].trim()} ({bestByeDPISummary.passedChecks}/{bestByeDPISummary.totalChecks} · {bestByeDPISummary.avgPingMs} мс)
+                      Лучшая: {byedpiNameById(bestByeDPISummary.strategy).split('·')[0].trim()} ({bestByeDPISummary.passedChecks}/{bestByeDPISummary.totalChecks} · {bestByeDPISummary.avgPingMs} мс{bestByeDPISummary.testedSni ? ` · SNI:${bestByeDPISummary.testedSni}` : ''})
                     </span>
                   )}
                 </div>
                 <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                  Поднимает изолированный экземпляр ciadpi.exe с выбранным SNI ({currentByeDPISni}) и проверяет доступность Discord, YouTube, Google, Cloudflare и DNS через SOCKS5.
+                  Поднимает изолированный ciadpi.exe и проверяет цели Discord, YouTube, Google, Cloudflare и DNS через SOCKS5. Для стратегий с <code>[SNI]</code> (или при подборе SNI) умеет автоматически перебирать выбранные SNI и сохранять лучший.
                 </div>
               </div>
 
@@ -2406,11 +2640,25 @@ export default function ForkSettings() {
                     <button
                       type="button"
                       className="fs-btn"
-                      onClick={() => void handleTestCurrentByeDPI()}
+                      onClick={() => void handleTestCurrentByeDPI(false)}
                       disabled={!byedpiInfo?.found || updatingByeDPI}
                     >
                       <IconPlayerPlay size={14} />
                       Тест текущей
+                    </button>
+                    <button
+                      type="button"
+                      className="fs-btn"
+                      onClick={() => void handleTestCurrentByeDPI(true)}
+                      disabled={!byedpiInfo?.found || updatingByeDPI}
+                      title="Прогнать текущую стратегию по всем отмеченным ниже SNI (даже если в стратегии нет {sni}, добавит -n {sni} -Qr) и выбрать лучший SNI"
+                      style={{
+                        background: 'rgba(59, 130, 246, 0.12)',
+                        borderColor: 'rgba(59, 130, 246, 0.38)',
+                      }}
+                    >
+                      <IconPlayerPlay size={14} />
+                      Подобрать SNI ({byedpiTestSnis.length})
                     </button>
                     <button
                       type="button"
@@ -2442,6 +2690,73 @@ export default function ForkSettings() {
                   </button>
                 )}
               </div>
+            </div>
+
+            {/* Настройка перебора разных SNI при тестировании */}
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 7,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'var(--bg-2)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={byedpiTestMultiSni}
+                    onChange={e => setByeDPITestMultiSni(e.target.checked)}
+                    disabled={testingByeDPI}
+                  />
+                  <span>Перебирать разные SNI для стратегий с [SNI] ({byedpiTestSnis.length} из {byedpiSniPresets.length})</span>
+                </label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="fs-sni-pill"
+                    disabled={testingByeDPI}
+                    onClick={() => {
+                      setByeDPITestMultiSni(true);
+                      setByeDPITestSnis([...byedpiSniPresets]);
+                    }}
+                  >
+                    Выбрать все SNI
+                  </button>
+                  <button
+                    type="button"
+                    className="fs-sni-pill"
+                    disabled={testingByeDPI}
+                    onClick={() => setByeDPITestSnis([currentByeDPISni])}
+                  >
+                    Только текущий
+                  </button>
+                </div>
+              </div>
+
+              {byedpiTestMultiSni && (
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                  {byedpiSniPresets.map(sniItem => {
+                    const checked = byedpiTestSnis.includes(sniItem);
+                    return (
+                      <button
+                        key={sniItem}
+                        type="button"
+                        disabled={testingByeDPI}
+                        className={`fs-sni-pill${checked ? ' fs-sni-pill--active' : ''}`}
+                        onClick={() => toggleByeDPITestSni(sniItem)}
+                        title={checked ? `Убрать ${sniItem} из перебора теста` : `Включить ${sniItem} в перебор теста`}
+                      >
+                        {checked ? '✓ ' : '+ '}
+                        {sniItem}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {testingByeDPI && byedpiProgress && (
@@ -2483,9 +2798,9 @@ export default function ForkSettings() {
                         if (byedpiReports[id]) {
                           setActiveByeDPIReport(byedpiReports[id]);
                         }
-                        void handleSelectByeDPIStrategy(id);
+                        void handleSelectByeDPIStrategy(id, sm.testedSni);
                       }}
-                      title={`Показать отчёт и выбрать стратегию ${byedpiNameById(id)}`}
+                      title={`Показать отчёт и выбрать стратегию ${byedpiNameById(id)}${sm.testedSni ? ` (лучший SNI: ${sm.testedSni})` : ''}`}
                     >
                       {sm.best ? '★ ' : ''}
                       {shortName}:{' '}
@@ -2493,6 +2808,9 @@ export default function ForkSettings() {
                         {sm.passedChecks}/{sm.totalChecks}
                       </span>{' '}
                       · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
+                      {sm.testedSni && (
+                        <span style={{ color: '#a78bfa', marginLeft: 4 }}>[{sm.testedSni}]</span>
+                      )}
                     </button>
                   );
                 })}
@@ -2586,13 +2904,54 @@ export default function ForkSettings() {
                       </span>
                     )}
                     <span style={{ fontWeight: 700, color: '#f8fafc' }}>
-                      Отчёт: {byedpiNameById(activeByeDPIReport.strategy)} (HTTP OK: {activeByeDPIReport.summary.httpOk}, ERR: {activeByeDPIReport.summary.httpErr}, UNSUP: {activeByeDPIReport.summary.httpUnsup})
+                      Отчёт: {byedpiNameById(activeByeDPIReport.strategy)}
+                      {activeByeDPIReport.testedSni ? ` · SNI: ${activeByeDPIReport.testedSni}` : ''} (HTTP OK: {activeByeDPIReport.summary.httpOk}, ERR: {activeByeDPIReport.summary.httpErr}, UNSUP: {activeByeDPIReport.summary.httpUnsup})
                     </span>
                   </div>
                   <span style={{ color: '#38bdf8' }}>
                     Успешно: {activeByeDPIReport.summary.passedChecks}/{activeByeDPIReport.summary.totalChecks} ({activeByeDPIReport.summary.successRate}%) · Ср. пинг: {activeByeDPIReport.summary.avgPingMs} мс
                   </span>
                 </div>
+
+                {activeByeDPIReport.sniResults && activeByeDPIReport.sniResults.length > 1 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 6,
+                      paddingBottom: 6,
+                      marginBottom: 6,
+                      borderBottom: '1px solid rgba(148, 163, 184, 0.16)',
+                    }}
+                  >
+                    <span style={{ color: '#94a3b8', fontSize: 10.5 }}>Результаты по SNI (клик — применить):</span>
+                    {activeByeDPIReport.sniResults.map(sr => (
+                      <button
+                        key={sr.sni}
+                        type="button"
+                        onClick={() => void handleApplyByeDPISni(sr.sni)}
+                        style={{
+                          padding: '2px 7px',
+                          borderRadius: 5,
+                          fontSize: 10.5,
+                          fontFamily: 'monospace',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          color: sr.best ? '#6ee7b7' : '#cbd5e1',
+                          background: sr.best ? 'rgba(16, 185, 129, 0.2)' : 'rgba(30, 41, 59, 0.85)',
+                          border: sr.best
+                            ? '1px solid rgba(16, 185, 129, 0.5)'
+                            : '1px solid rgba(148, 163, 184, 0.28)',
+                        }}
+                        title={`Применить ${sr.sni} как текущий Fake SNI`}
+                      >
+                        {sr.best ? '★ ' : ''}
+                        {sr.sni}: {sr.passedChecks}/{sr.totalChecks} ({sr.avgPingMs} мс)
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {activeByeDPIReport.targets.map(t => (

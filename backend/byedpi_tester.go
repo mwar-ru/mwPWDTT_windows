@@ -261,10 +261,14 @@ func checkSingleByeDPITarget(ctx context.Context, d tunnelDialer, t zapretTestTa
 	return res
 }
 
-func runSingleByeDPIStrategyTest(ctx context.Context, s AppSettings, preset ByeDPIStrategyPreset, logf func(level, msg string)) (ZapretStrategyTestReport, error) {
+func runSingleByeDPIStrategyWithSNI(ctx context.Context, s AppSettings, preset ByeDPIStrategyPreset, sni string, forceSNI bool) (ZapretStrategyTestReport, error) {
 	info := DiscoverByeDPI(s)
+	sni = normalizeByeDPISNI(sni)
 	report := ZapretStrategyTestReport{
 		Strategy: preset.ID,
+	}
+	if preset.UsesSNI || forceSNI {
+		report.TestedSNI = sni
 	}
 	if !info.Found || info.CiadpiPath == "" {
 		err := fmt.Errorf("ciadpi.exe не найден — нажмите «Установить ByeDPI»")
@@ -272,8 +276,13 @@ func runSingleByeDPIStrategyTest(ctx context.Context, s AppSettings, preset ByeD
 		return report, err
 	}
 
+	rawArgs := preset.Args
+	if forceSNI && !preset.UsesSNI {
+		rawArgs = strings.TrimSpace(rawArgs) + " -n {sni} -Qr"
+	}
+
 	testPort := DefaultByeDPITesterPort
-	cmd, outBuf, _, err := startByeDPIProcess(info.CiadpiPath, info.ResolvedDir, preset.Args, info.SNI, testPort)
+	cmd, outBuf, _, err := startByeDPIProcess(info.CiadpiPath, info.ResolvedDir, rawArgs, sni, testPort)
 	if err != nil {
 		report.Error = err.Error()
 		return report, err
@@ -328,8 +337,9 @@ func runSingleByeDPIStrategyTest(ctx context.Context, s AppSettings, preset ByeD
 	}
 
 	summary := ZapretStrategySummary{
-		Strategy: preset.ID,
-		TestedAt: time.Now().Format("15:04:05"),
+		Strategy:  preset.ID,
+		TestedAt:  time.Now().Format("15:04:05"),
+		TestedSNI: report.TestedSNI,
 	}
 
 	var pingSum, pingCount int
@@ -366,16 +376,42 @@ func runSingleByeDPIStrategyTest(ctx context.Context, s AppSettings, preset ByeD
 
 	report.Targets = results
 	report.Summary = summary
-	report = byedpiTester.saveReport(report)
-
-	if logf != nil {
-		logf("INFO", fmt.Sprintf("[ByeDPI Тест] %s: успешно %d/%d (%d%%), средний пинг %d мс",
-			preset.Name, report.Summary.PassedChecks, report.Summary.TotalChecks, report.Summary.SuccessRate, report.Summary.AvgPingMs))
-	}
 	return report, nil
 }
 
-func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset) ([]ZapretStrategyTestReport, error) {
+func isBetterByeDPIReport(cand, cur ZapretStrategyTestReport) bool {
+	if cand.Summary.PassedChecks != cur.Summary.PassedChecks {
+		return cand.Summary.PassedChecks > cur.Summary.PassedChecks
+	}
+	if cand.Summary.PassedChecks > 0 && cand.Summary.AvgPingMs > 0 {
+		if cur.Summary.AvgPingMs <= 0 || cand.Summary.AvgPingMs < cur.Summary.AvgPingMs {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCandidateSNIs(s AppSettings, candidateSNIs []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range candidateSNIs {
+		v := strings.TrimSpace(strings.Trim(raw, "\"'"))
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, normalizeByeDPISNI(s.ByeDPISNI))
+	}
+	return out
+}
+
+func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs []string, forceSNI bool) ([]ZapretStrategyTestReport, error) {
 	if !byedpiTester.running.CompareAndSwap(false, true) {
 		return nil, errors.New("тестирование стратегий ByeDPI уже запущено")
 	}
@@ -393,37 +429,88 @@ func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset) ([]ZapretStrat
 	}()
 
 	s := app.store.LoadSettings()
+	snis := normalizeCandidateSNIs(s, candidateSNIs)
 	var reports []ZapretStrategyTestReport
 	total := len(presets)
 	for i, preset := range presets {
 		if ctx.Err() != nil {
 			break
 		}
-		app.onBridgeEvent("byedpi_test_progress", ZapretTestProgress{
-			Running:         true,
-			CurrentStrategy: preset.ID,
-			CurrentIndex:    i + 1,
-			TotalStrategies: total,
-			Phase:           fmt.Sprintf("Тестирование %s (%d из %d)...", preset.Name, i+1, total),
-		})
 
-		rep, err := runSingleByeDPIStrategyTest(ctx, s, preset, func(level, msg string) {
-			app.onBridgeEvent("log", level, msg)
-		})
-		if err != nil && errors.Is(err, context.Canceled) {
+		snisForPreset := []string{snis[0]}
+		if (preset.UsesSNI || forceSNI) && len(snis) > 1 {
+			snisForPreset = snis
+		}
+
+		var bestRep ZapretStrategyTestReport
+		var sniResults []ByeDPISNITestResult
+		bestSNIIdx := 0
+
+		for sniIdx, curSNI := range snisForPreset {
+			if ctx.Err() != nil {
+				break
+			}
+			phaseText := fmt.Sprintf("Тестирование %s (%d из %d)...", preset.Name, i+1, total)
+			if len(snisForPreset) > 1 {
+				phaseText = fmt.Sprintf("Тестирование %s · SNI %s (%d/%d) [стратегия %d из %d]...",
+					preset.Name, curSNI, sniIdx+1, len(snisForPreset), i+1, total)
+			}
+			app.onBridgeEvent("byedpi_test_progress", ZapretTestProgress{
+				Running:         true,
+				CurrentStrategy: preset.ID,
+				CurrentIndex:    i + 1,
+				TotalStrategies: total,
+				Phase:           phaseText,
+			})
+
+			rep, err := runSingleByeDPIStrategyWithSNI(ctx, s, preset, curSNI, forceSNI)
+			if err != nil && errors.Is(err, context.Canceled) {
+				break
+			}
+
+			sniResults = append(sniResults, ByeDPISNITestResult{
+				SNI:          curSNI,
+				PassedChecks: rep.Summary.PassedChecks,
+				TotalChecks:  rep.Summary.TotalChecks,
+				AvgPingMs:    rep.Summary.AvgPingMs,
+				SuccessRate:  rep.Summary.SuccessRate,
+			})
+
+			if sniIdx == 0 || isBetterByeDPIReport(rep, bestRep) {
+				bestRep = rep
+				bestSNIIdx = sniIdx
+			}
+		}
+
+		if ctx.Err() != nil {
 			break
 		}
-		if latest, ok := byedpiTester.getSummaries()[rep.Strategy]; ok {
-			rep.Summary = latest
+
+		if len(sniResults) > 0 && bestSNIIdx >= 0 && bestSNIIdx < len(sniResults) {
+			sniResults[bestSNIIdx].Best = true
+			bestRep.SNIResults = sniResults
 		}
-		reports = append(reports, rep)
-		repCopy := rep
+
+		bestRep = byedpiTester.saveReport(bestRep)
+		if latest, ok := byedpiTester.getSummaries()[bestRep.Strategy]; ok {
+			bestRep.Summary = latest
+		}
+
+		sniNote := ""
+		if bestRep.TestedSNI != "" {
+			sniNote = fmt.Sprintf(", SNI: %s", bestRep.TestedSNI)
+		}
+		app.onBridgeEvent("log", "INFO", fmt.Sprintf("[ByeDPI Тест] %s: успешно %d/%d (%d%%), средний пинг %d мс%s",
+			preset.Name, bestRep.Summary.PassedChecks, bestRep.Summary.TotalChecks, bestRep.Summary.SuccessRate, bestRep.Summary.AvgPingMs, sniNote))
+
+		reports = append(reports, bestRep)
+		repCopy := bestRep
 		app.onBridgeEvent("byedpi_test_progress", ZapretTestProgress{
 			Running:         i+1 < total,
 			CurrentStrategy: preset.ID,
 			CurrentIndex:    i + 1,
 			TotalStrategies: total,
-			Phase:           fmt.Sprintf("Завершено: %s (%d/%d)", preset.Name, rep.Summary.PassedChecks, rep.Summary.TotalChecks),
+			Phase:           fmt.Sprintf("Завершено: %s (%d/%d%s)", preset.Name, bestRep.Summary.PassedChecks, bestRep.Summary.TotalChecks, sniNote),
 			LastReport:      &repCopy,
 		})
 	}

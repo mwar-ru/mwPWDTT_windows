@@ -9,7 +9,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.22"
+const Version = "1.6.0-st.23"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -403,6 +403,115 @@ func (a *App) DeleteByeDPICustomStrategy(id string) (ByeDPIInfo, error) {
 	return DiscoverByeDPI(s), err
 }
 
+func (a *App) AddByeDPISNI(sni string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	sni = strings.TrimSpace(strings.Trim(sni, "\"'"))
+	if sni == "" {
+		return a.GetByeDPIInfo(), fmt.Errorf("SNI не может быть пустым")
+	}
+
+	s := a.store.LoadSettings()
+	if len(s.ByeDPIRemovedSNIs) > 0 {
+		var keepRemoved []string
+		for _, rem := range s.ByeDPIRemovedSNIs {
+			if !strings.EqualFold(strings.TrimSpace(rem), sni) {
+				keepRemoved = append(keepRemoved, rem)
+			}
+		}
+		s.ByeDPIRemovedSNIs = keepRemoved
+	}
+
+	inDefaults := false
+	for _, def := range defaultByeDPISNIPresets {
+		if strings.EqualFold(def, sni) {
+			inDefaults = true
+			break
+		}
+	}
+	if !inDefaults {
+		inCustom := false
+		for _, cu := range s.ByeDPICustomSNIs {
+			if strings.EqualFold(strings.TrimSpace(cu), sni) {
+				inCustom = true
+				break
+			}
+		}
+		if !inCustom {
+			s.ByeDPICustomSNIs = append(s.ByeDPICustomSNIs, sni)
+		}
+	}
+
+	s.ByeDPISNI = sni
+	err := a.store.SaveSettings(s)
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) DeleteByeDPISNI(sni string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	sni = strings.TrimSpace(strings.Trim(sni, "\"'"))
+	if sni == "" {
+		return a.GetByeDPIInfo(), nil
+	}
+
+	s := a.store.LoadSettings()
+	var keepCustom []string
+	for _, cu := range s.ByeDPICustomSNIs {
+		if !strings.EqualFold(strings.TrimSpace(cu), sni) {
+			keepCustom = append(keepCustom, cu)
+		}
+	}
+	s.ByeDPICustomSNIs = keepCustom
+
+	isDefault := false
+	for _, def := range defaultByeDPISNIPresets {
+		if strings.EqualFold(def, sni) {
+			isDefault = true
+			break
+		}
+	}
+	if isDefault {
+		alreadyRemoved := false
+		for _, rem := range s.ByeDPIRemovedSNIs {
+			if strings.EqualFold(strings.TrimSpace(rem), sni) {
+				alreadyRemoved = true
+				break
+			}
+		}
+		if !alreadyRemoved {
+			s.ByeDPIRemovedSNIs = append(s.ByeDPIRemovedSNIs, sni)
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(s.ByeDPISNI), sni) {
+		s.ByeDPISNI = ""
+		remaining := buildByeDPISNIList(s)
+		if len(remaining) > 0 {
+			s.ByeDPISNI = remaining[0]
+		} else {
+			s.ByeDPISNI = DefaultByeDPISNI
+		}
+	}
+
+	err := a.store.SaveSettings(s)
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) SyncByeDPIWithByeByeDPI() (ByeDPISyncResult, error) {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	res, err := SyncByeDPIFromGitHub(&s, func(level, msg string) {
+		a.onBridgeEvent("log", level, msg)
+	})
+	if err != nil {
+		return res, err
+	}
+	if saveErr := a.store.SaveSettings(s); saveErr != nil {
+		return res, saveErr
+	}
+	res.Info = DiscoverByeDPI(s)
+	return res, nil
+}
+
 func (a *App) PickByeDPIDirDialog() (string, error) {
 	if a.ctx == nil {
 		return "", nil
@@ -426,11 +535,15 @@ func (a *App) GetByeDPITestReports() map[string]ZapretStrategyTestReport {
 }
 
 func (a *App) TestByeDPIStrategy(strategyID string) (ZapretStrategyTestReport, error) {
+	return a.TestByeDPIStrategyWithSNIs(strategyID, nil, false)
+}
+
+func (a *App) TestByeDPIStrategyWithSNIs(strategyID string, snis []string, forceSNI bool) (ZapretStrategyTestReport, error) {
 	a.ensureByeDPITesterInit()
 	s := a.store.LoadSettings()
 	info := DiscoverByeDPI(s)
 	chosen := pickByeDPIStrategy(info.Strategies, strategyID)
-	reps, err := executeByeDPITests(a, []ByeDPIStrategyPreset{chosen})
+	reps, err := executeByeDPITests(a, []ByeDPIStrategyPreset{chosen}, snis, forceSNI)
 	if err != nil {
 		return ZapretStrategyTestReport{Strategy: chosen.ID, Error: err.Error()}, err
 	}
@@ -441,13 +554,17 @@ func (a *App) TestByeDPIStrategy(strategyID string) (ZapretStrategyTestReport, e
 }
 
 func (a *App) TestAllByeDPIStrategies() ([]ZapretStrategyTestReport, error) {
+	return a.TestAllByeDPIStrategiesWithSNIs(nil)
+}
+
+func (a *App) TestAllByeDPIStrategiesWithSNIs(snis []string) ([]ZapretStrategyTestReport, error) {
 	a.ensureByeDPITesterInit()
 	s := a.store.LoadSettings()
 	info := DiscoverByeDPI(s)
 	if !info.Found || info.CiadpiPath == "" {
 		return nil, fmt.Errorf("ciadpi.exe не найден — нажмите «Установить ByeDPI»")
 	}
-	return executeByeDPITests(a, info.Strategies)
+	return executeByeDPITests(a, info.Strategies, snis, false)
 }
 
 func (a *App) StopByeDPITests() {
