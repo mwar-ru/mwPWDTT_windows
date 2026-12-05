@@ -9,7 +9,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.24"
+const Version = "1.6.0-st.25"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -263,7 +263,16 @@ func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {
 	s.ZapretDir = customDir
 	s.ZapretStrategy = strategy
 	err := a.store.SaveSettings(s)
-	return DiscoverZapret(s.ZapretDir, s.ZapretStrategy), err
+	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	if err != nil {
+		return info, err
+	}
+	if a.bridge != nil && a.bridge.IsZapretActive() {
+		if reloadErr := a.bridge.ReloadZapret(s.ZapretDir, s.ZapretStrategy); reloadErr != nil {
+			return info, reloadErr
+		}
+	}
+	return info, nil
 }
 
 func (a *App) PickZapretDirDialog() (string, error) {
@@ -345,7 +354,16 @@ func (a *App) SetByeDPIConfig(customDir, strategy, sni string, systemProxy bool)
 	sysProxy := systemProxy
 	s.ByeDPISystemProxy = &sysProxy
 	err := a.store.SaveSettings(s)
-	return DiscoverByeDPI(s), err
+	info := DiscoverByeDPI(s)
+	if err != nil {
+		return info, err
+	}
+	if a.bridge != nil && a.bridge.IsByeDPIActive() {
+		if reloadErr := a.bridge.ReloadByeDPI(s); reloadErr != nil {
+			return info, reloadErr
+		}
+	}
+	return info, nil
 }
 
 func (a *App) SaveByeDPICustomStrategy(id, name, args string) (ByeDPIInfo, error) {
@@ -382,7 +400,16 @@ func (a *App) SaveByeDPICustomStrategy(id, name, args string) (ByeDPIInfo, error
 	}
 	s.ByeDPIStrategy = id
 	err := a.store.SaveSettings(s)
-	return DiscoverByeDPI(s), err
+	info := DiscoverByeDPI(s)
+	if err != nil {
+		return info, err
+	}
+	if a.bridge != nil && a.bridge.IsByeDPIActive() {
+		if reloadErr := a.bridge.ReloadByeDPI(s); reloadErr != nil {
+			return info, reloadErr
+		}
+	}
+	return info, nil
 }
 
 func (a *App) DeleteByeDPICustomStrategy(id string) (ByeDPIInfo, error) {
@@ -396,11 +423,21 @@ func (a *App) DeleteByeDPICustomStrategy(id string) (ByeDPIInfo, error) {
 		}
 	}
 	s.ByeDPICustomStrategies = filtered
-	if s.ByeDPIStrategy == id {
+	wasSelected := s.ByeDPIStrategy == id
+	if wasSelected {
 		s.ByeDPIStrategy = DefaultByeDPIStrategyID
 	}
 	err := a.store.SaveSettings(s)
-	return DiscoverByeDPI(s), err
+	info := DiscoverByeDPI(s)
+	if err != nil {
+		return info, err
+	}
+	if wasSelected && a.bridge != nil && a.bridge.IsByeDPIActive() {
+		if reloadErr := a.bridge.ReloadByeDPI(s); reloadErr != nil {
+			return info, reloadErr
+		}
+	}
+	return info, nil
 }
 
 func (a *App) AddByeDPISNI(sni string) (ByeDPIInfo, error) {
@@ -443,7 +480,16 @@ func (a *App) AddByeDPISNI(sni string) (ByeDPIInfo, error) {
 
 	s.ByeDPISNI = sni
 	err := a.store.SaveSettings(s)
-	return DiscoverByeDPI(s), err
+	info := DiscoverByeDPI(s)
+	if err != nil {
+		return info, err
+	}
+	if a.bridge != nil && a.bridge.IsByeDPIActive() {
+		if reloadErr := a.bridge.ReloadByeDPI(s); reloadErr != nil {
+			return info, reloadErr
+		}
+	}
+	return info, nil
 }
 
 func (a *App) DeleteByeDPISNI(sni string) (ByeDPIInfo, error) {
@@ -482,7 +528,9 @@ func (a *App) DeleteByeDPISNI(sni string) (ByeDPIInfo, error) {
 		}
 	}
 
+	sniChanged := false
 	if strings.EqualFold(strings.TrimSpace(s.ByeDPISNI), sni) {
+		sniChanged = true
 		s.ByeDPISNI = ""
 		remaining := buildByeDPISNIList(s)
 		if len(remaining) > 0 {
@@ -493,7 +541,16 @@ func (a *App) DeleteByeDPISNI(sni string) (ByeDPIInfo, error) {
 	}
 
 	err := a.store.SaveSettings(s)
-	return DiscoverByeDPI(s), err
+	info := DiscoverByeDPI(s)
+	if err != nil {
+		return info, err
+	}
+	if sniChanged && a.bridge != nil && a.bridge.IsByeDPIActive() {
+		if reloadErr := a.bridge.ReloadByeDPI(s); reloadErr != nil {
+			return info, reloadErr
+		}
+	}
+	return info, nil
 }
 
 func (a *App) SyncByeDPIWithByeByeDPI() (ByeDPISyncResult, error) {

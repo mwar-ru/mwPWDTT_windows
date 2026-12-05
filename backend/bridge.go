@@ -276,11 +276,58 @@ func (b *Bridge) connectByeDPI(params ConnectParams, sessID uint64) error {
 			b.onEvent("log", "INFO", fmt.Sprintf("[ByeDPI] Системный прокси Windows переключён на %s (SOCKS5 + HTTP CONNECT → ciadpi.exe)", localProxyAddr))
 		}
 	} else {
+		if b.store != nil {
+			disableWindowsSystemProxy(b.store.Dir())
+		}
 		b.onEvent("log", "INFO", fmt.Sprintf("[ByeDPI] Локальный прокси %s (SOCKS5 + HTTP CONNECT) и %s (ciadpi.exe) запущены без системного прокси", localProxyAddr, ciadpiAddr))
 	}
 
 	b.onEvent("state_changed", "connected")
 	return nil
+}
+
+// ReloadZapret restarts the running winws.exe process in-place with updated dir/strategy
+// if Zapret is currently active. No-op when Zapret is not connected.
+func (b *Bridge) ReloadZapret(dir, strategy string) error {
+	b.mu.Lock()
+	if !b.running || !b.zapretActive {
+		b.mu.Unlock()
+		return nil
+	}
+	params := b.lastParams
+	params.Mode = "zapret"
+	params.ZapretDir = strings.TrimSpace(dir)
+	params.ZapretStrategy = strings.TrimSpace(strategy)
+	b.lastParams = params
+	b.session++
+	sessID := b.session
+	b.mu.Unlock()
+
+	b.onEvent("log", "INFO", fmt.Sprintf("[Zapret] Горячий перезапуск со стратегией %s...", params.ZapretStrategy))
+	return b.connectZapret(params, sessID)
+}
+
+// ReloadByeDPI restarts the running ciadpi.exe process in-place with updated strategy/SNI/settings
+// if ByeDPI is currently active, flushing old proxied sockets so new connections use the new strategy immediately.
+func (b *Bridge) ReloadByeDPI(s AppSettings) error {
+	b.mu.Lock()
+	if !b.running || !b.byedpiActive {
+		b.mu.Unlock()
+		return nil
+	}
+	params := b.lastParams
+	params.Mode = "byedpi"
+	params.ByeDPIDir = strings.TrimSpace(s.ByeDPIDir)
+	params.ByeDPIStrategy = strings.TrimSpace(s.ByeDPIStrategy)
+	params.ByeDPISNI = normalizeByeDPISNI(s.ByeDPISNI)
+	params.ByeDPISystemProxy = s.ByeDPISystemProxy
+	b.lastParams = params
+	b.session++
+	sessID := b.session
+	b.mu.Unlock()
+
+	b.onEvent("log", "INFO", fmt.Sprintf("[ByeDPI] Горячий перезапуск (стратегия: %s, SNI: %s)...", params.ByeDPIStrategy, params.ByeDPISNI))
+	return b.connectByeDPI(params, sessID)
 }
 
 func (b *Bridge) Disconnect() {

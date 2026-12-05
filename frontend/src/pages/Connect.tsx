@@ -739,47 +739,42 @@ export default function Connect() {
     setZapretStrategy(nextStrat);
     const curSettings = settingsStore.get();
     settingsStore.save({ ...curSettings, zapretStrategy: nextStrat });
+    const isActive = isZapret && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting');
     try {
       await getDPIExt()?.SetZapretConfig?.(curSettings.zapretDir || '', nextStrat);
-    } catch {
-      // ignore
-    }
-    if (isZapret && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting')) {
-      pendingReconnectRef.current = true;
-      tunnelStore.set('disconnecting');
-      toastStore.show(`Перезапуск Zapret со стратегией ${nextStrat.replace(/\.bat$/i, '')}...`, 2800);
-      try {
-        await WailsDisconnect();
-      } finally {
-        tunnelStore.set('idle');
+      if (isActive) {
+        toastStore.show(`Zapret перезапущен со стратегией ${nextStrat.replace(/\.bat$/i, '')}`, 2800);
       }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка переключения стратегии Zapret: ${msg}`, 4500);
     }
   };
 
   const handleChangeByeDPIStrategy = async (nextStratId: string) => {
     setByeDPIStrategy(nextStratId);
     const curSettings = settingsStore.get();
-    settingsStore.save({ ...curSettings, byedpiStrategy: nextStratId });
+    const sumSni = byedpiSummaries[nextStratId]?.testedSni;
+    const nextSni = sumSni || curSettings.byedpiSni || byedpiSni;
+    if (sumSni) {
+      setByeDPISni(nextSni);
+    }
+    settingsStore.save({ ...curSettings, byedpiStrategy: nextStratId, byedpiSni: nextSni });
+    const isActive = isByeDPI && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting');
+    const presetName = byedpiStrategies.find(st => st.id === nextStratId)?.name || nextStratId;
     try {
       await getDPIExt()?.SetByeDPIConfig?.(
         curSettings.byedpiDir || '',
         nextStratId,
-        curSettings.byedpiSni || byedpiSni,
+        nextSni,
         curSettings.byedpiSystemProxy !== false,
       );
-    } catch {
-      // ignore
-    }
-    if (isByeDPI && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting')) {
-      pendingReconnectRef.current = true;
-      tunnelStore.set('disconnecting');
-      const presetName = byedpiStrategies.find(st => st.id === nextStratId)?.name || nextStratId;
-      toastStore.show(`Перезапуск ByeDPI со стратегией ${presetName}...`, 2800);
-      try {
-        await WailsDisconnect();
-      } finally {
-        tunnelStore.set('idle');
+      if (isActive) {
+        toastStore.show(`ByeDPI перезапущен: ${presetName} (SNI: ${nextSni})`, 2800);
       }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка переключения стратегии ByeDPI: ${msg}`, 4500);
     }
   };
 

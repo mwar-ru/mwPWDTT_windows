@@ -473,9 +473,10 @@ export default function ForkSettings() {
           updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
         }));
       }
-      toastStore.show(`Стратегия Zapret: ${strat.replace(/\.bat$/i, '')}`, 2500);
-    } catch {
-      // ignore
+      toastStore.show(`Стратегия Zapret применена: ${strat.replace(/\.bat$/i, '')}`, 2500);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка применения стратегии Zapret: ${msg}`, 4500);
     }
   };
 
@@ -657,7 +658,7 @@ export default function ForkSettings() {
     nextStrategy: string,
     nextSni: string,
     nextSysProxy: boolean,
-  ) => {
+  ): Promise<boolean> => {
     update('byedpiDir', nextDir);
     update('byedpiStrategy', nextStrategy);
     update('byedpiSni', nextSni);
@@ -673,8 +674,11 @@ export default function ForkSettings() {
         }));
       }
       window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
-    } catch {
-      // ignore outside Wails
+      return true;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка применения настроек ByeDPI: ${msg}`, 4500);
+      return false;
     }
   };
 
@@ -766,31 +770,33 @@ export default function ForkSettings() {
   const handleSelectByeDPIStrategy = async (stratId: string, overrideSni?: string) => {
     const sumSni = overrideSni || byedpiSummaries[stratId]?.testedSni;
     const nextSni = sumSni || settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
-    await saveByeDPIConfig(
+    const ok = await saveByeDPIConfig(
       settings.byedpiDir || '',
       stratId,
       nextSni,
       settings.byedpiSystemProxy !== false,
     );
+    if (!ok) return;
     const list = byedpiInfo?.strategies || FALLBACK_BYEDPI_PRESETS;
     const found = list.find(s => s.id === stratId);
     toastStore.show(
       sumSni
-        ? `Стратегия ByeDPI: ${found?.name || stratId} (SNI: ${nextSni})`
-        : `Стратегия ByeDPI: ${found?.name || stratId}`,
+        ? `Стратегия ByeDPI применена: ${found?.name || stratId} (SNI: ${nextSni})`
+        : `Стратегия ByeDPI применена: ${found?.name || stratId}`,
       2500,
     );
   };
 
   const handleApplyByeDPISni = async (nextSni: string) => {
     const clean = nextSni.trim().replace(/^["']+|["']+$/g, '') || 'www.google.com';
-    await saveByeDPIConfig(
+    const ok = await saveByeDPIConfig(
       settings.byedpiDir || '',
       settings.byedpiStrategy || byedpiInfo?.selected || 'win_default',
       clean,
       settings.byedpiSystemProxy !== false,
     );
-    toastStore.show(`Fake SNI для ByeDPI выбран: ${clean}`, 2500);
+    if (!ok) return;
+    toastStore.show(`Fake SNI для ByeDPI применён: ${clean}`, 2500);
   };
 
   const handleAddByeDPISniToList = async (rawSni: string) => {

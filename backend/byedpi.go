@@ -948,14 +948,14 @@ func (b *byedpiRunner) Start(s AppSettings, internalPort int, logf func(level, m
 		}
 	}(cmd, done, outBuf)
 
-	if !waitForLocalTCPPort(listenAddr, 1200*time.Millisecond) {
-		if !b.IsRunning() {
-			errText := strings.TrimSpace(outBuf.String())
-			if errText == "" {
-				errText = "процесс завершился сразу после запуска"
-			}
-			return "", fmt.Errorf("ciadpi.exe не запустился (%s): %s", strings.Join(fullArgs, " "), errText)
+	_ = waitForLocalTCPPort(listenAddr, 1200*time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
+	if !b.IsRunning() {
+		errText := strings.TrimSpace(outBuf.String())
+		if errText == "" {
+			errText = "процесс завершился сразу после запуска"
 		}
+		return "", fmt.Errorf("ciadpi.exe не запустился (%s): %s", strings.Join(fullArgs, " "), errText)
 	}
 
 	if logf != nil {
