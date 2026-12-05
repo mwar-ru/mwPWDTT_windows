@@ -3,11 +3,13 @@ package backend
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.21"
+const Version = "1.6.0-st.22"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -32,6 +34,12 @@ func NewApp() *App {
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	a.ensureZapretTesterInit()
+	a.ensureByeDPITesterInit()
+
+	if a.store != nil {
+		// Crash recovery: restore Windows System Proxy if a previous ByeDPI session exited abnormally
+		disableWindowsSystemProxy(a.store.Dir())
+	}
 
 	settings := a.store.LoadSettings()
 	InitTrayStateFromSettings(settings)
@@ -59,8 +67,12 @@ func (a *App) Startup(ctx context.Context) {
 // Shutdown вызывается Wails при закрытии приложения.
 func (a *App) Shutdown(ctx context.Context) {
 	zapretTester.stop()
+	byedpiTester.stop()
 	if a.bridge != nil {
 		a.bridge.Disconnect()
+	}
+	if a.store != nil {
+		disableWindowsSystemProxy(a.store.Dir())
 	}
 	wg.StopProxyServer()
 }
@@ -264,6 +276,182 @@ func (a *App) PickZapretDirDialog() (string, error) {
 		Title:            "Выберите папку zapret-discord-youtube (где лежат general*.bat и папка bin)",
 		DefaultDirectory: info.ResolvedDir,
 	})
+}
+
+// ═══════════════════════════════════════════════════
+// BYEDPI (EXTERNAL ciadpi.exe)
+// ═══════════════════════════════════════════════════
+
+func (a *App) ensureByeDPITesterInit() {
+	if a.store != nil {
+		byedpiTester.initCachePath(a.store.Dir())
+	}
+}
+
+func (a *App) GetByeDPIInfo() ByeDPIInfo {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	return DiscoverByeDPI(s)
+}
+
+func (a *App) CheckByeDPIUpdate() ByeDPIInfo {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	return CheckByeDPIUpdate(s)
+}
+
+func (a *App) UpdateByeDPI() (ByeDPIInfo, error) {
+	return a.InstallByeDPIVersion("")
+}
+
+func (a *App) InstallByeDPIVersion(targetVersion string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	wasByeDPI := a.bridge != nil && a.bridge.IsByeDPIActive()
+	var lastParams ConnectParams
+	if a.bridge != nil {
+		lastParams = a.bridge.LastParams()
+	}
+	if wasByeDPI {
+		a.bridge.Disconnect()
+	}
+
+	info, err := UpdateByeDPIDir(s, targetVersion, func(level, msg string) {
+		a.onBridgeEvent("log", level, msg)
+	})
+	if err != nil {
+		return info, err
+	}
+
+	if wasByeDPI && a.bridge != nil {
+		lastParams.Mode = "byedpi"
+		_ = a.bridge.Connect(lastParams)
+	}
+	return info, nil
+}
+
+func (a *App) OpenByeDPIReleasesPage() {
+	if a.ctx != nil {
+		wails.BrowserOpenURL(a.ctx, ByeDPIReleasesPageURL)
+	}
+}
+
+func (a *App) SetByeDPIConfig(customDir, strategy, sni string, systemProxy bool) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	s.ByeDPIDir = strings.TrimSpace(customDir)
+	s.ByeDPIStrategy = strings.TrimSpace(strategy)
+	s.ByeDPISNI = normalizeByeDPISNI(sni)
+	sysProxy := systemProxy
+	s.ByeDPISystemProxy = &sysProxy
+	err := a.store.SaveSettings(s)
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) SaveByeDPICustomStrategy(id, name, args string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	name = strings.TrimSpace(name)
+	args = strings.TrimSpace(args)
+	if args == "" {
+		return a.GetByeDPIInfo(), fmt.Errorf("аргументы стратегии не могут быть пустыми")
+	}
+	if name == "" {
+		name = "Своя стратегия"
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		id = fmt.Sprintf("custom_%d", time.Now().UnixMilli())
+	}
+
+	s := a.store.LoadSettings()
+	updated := false
+	for i := range s.ByeDPICustomStrategies {
+		if s.ByeDPICustomStrategies[i].ID == id {
+			s.ByeDPICustomStrategies[i].Name = name
+			s.ByeDPICustomStrategies[i].Args = args
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		s.ByeDPICustomStrategies = append([]ByeDPICustomStrategy{{
+			ID:   id,
+			Name: name,
+			Args: args,
+		}}, s.ByeDPICustomStrategies...)
+	}
+	s.ByeDPIStrategy = id
+	err := a.store.SaveSettings(s)
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) DeleteByeDPICustomStrategy(id string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	id = strings.TrimSpace(id)
+	s := a.store.LoadSettings()
+	var filtered []ByeDPICustomStrategy
+	for _, c := range s.ByeDPICustomStrategies {
+		if c.ID != id {
+			filtered = append(filtered, c)
+		}
+	}
+	s.ByeDPICustomStrategies = filtered
+	if s.ByeDPIStrategy == id {
+		s.ByeDPIStrategy = DefaultByeDPIStrategyID
+	}
+	err := a.store.SaveSettings(s)
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) PickByeDPIDirDialog() (string, error) {
+	if a.ctx == nil {
+		return "", nil
+	}
+	s := a.store.LoadSettings()
+	info := DiscoverByeDPI(s)
+	return wails.OpenDirectoryDialog(a.ctx, wails.OpenDialogOptions{
+		Title:            "Выберите папку ByeDPI (где находится или будет установлен ciadpi.exe)",
+		DefaultDirectory: info.ResolvedDir,
+	})
+}
+
+func (a *App) GetByeDPITestSummaries() map[string]ZapretStrategySummary {
+	a.ensureByeDPITesterInit()
+	return byedpiTester.getSummaries()
+}
+
+func (a *App) GetByeDPITestReports() map[string]ZapretStrategyTestReport {
+	a.ensureByeDPITesterInit()
+	return byedpiTester.getReports()
+}
+
+func (a *App) TestByeDPIStrategy(strategyID string) (ZapretStrategyTestReport, error) {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	info := DiscoverByeDPI(s)
+	chosen := pickByeDPIStrategy(info.Strategies, strategyID)
+	reps, err := executeByeDPITests(a, []ByeDPIStrategyPreset{chosen})
+	if err != nil {
+		return ZapretStrategyTestReport{Strategy: chosen.ID, Error: err.Error()}, err
+	}
+	if len(reps) > 0 {
+		return reps[0], nil
+	}
+	return ZapretStrategyTestReport{Strategy: chosen.ID}, nil
+}
+
+func (a *App) TestAllByeDPIStrategies() ([]ZapretStrategyTestReport, error) {
+	a.ensureByeDPITesterInit()
+	s := a.store.LoadSettings()
+	info := DiscoverByeDPI(s)
+	if !info.Found || info.CiadpiPath == "" {
+		return nil, fmt.Errorf("ciadpi.exe не найден — нажмите «Установить ByeDPI»")
+	}
+	return executeByeDPITests(a, info.Strategies)
+}
+
+func (a *App) StopByeDPITests() {
+	byedpiTester.stop()
 }
 
 func (a *App) CheckUpdate() *UpdateInfo {

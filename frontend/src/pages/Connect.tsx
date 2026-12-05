@@ -17,8 +17,21 @@ import { toastStore } from '../lib/stores/toastStore';
 import { logStore } from '../lib/stores/logStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { SaveProfile } from '../../wailsjs/go/backend/App';
-import type { Server, TunnelState, ZapretInfo, ZapretStrategySummary } from '../lib/types';
-import { ZAPRET_SERVER_ID, formatZapretStrategyLabel, sortZapretStrategies } from '../lib/types';
+import type {
+  ByeDPIInfo,
+  ByeDPIStrategyPreset,
+  Server,
+  TunnelState,
+  ZapretInfo,
+  ZapretStrategySummary,
+} from '../lib/types';
+import {
+  BYEDPI_SERVER_ID,
+  ZAPRET_SERVER_ID,
+  formatByeDPIStrategyLabel,
+  formatZapretStrategyLabel,
+  sortZapretStrategies,
+} from '../lib/types';
 import { Connect as WailsConnect, Disconnect as WailsDisconnect, ListProfiles } from '../../wailsjs/go/backend/App';
 import shapeLight from '../assets/shape-light.png';
 import shapeDark from '../assets/shape-dark.png';
@@ -28,14 +41,17 @@ import { enterProxyMode, leaveProxyMode, onProxyReconnect } from '../lib/utils/p
 
 import './Connect.css';
 
-type WailsZapretExt = {
+type WailsDPIExt = {
   GetZapretInfo?: () => Promise<ZapretInfo>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
   GetZapretTestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
+  GetByeDPIInfo?: () => Promise<ByeDPIInfo>;
+  SetByeDPIConfig?: (customDir: string, strategy: string, sni: string, systemProxy: boolean) => Promise<ByeDPIInfo>;
+  GetByeDPITestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
 };
 
-function getZapretExt(): WailsZapretExt | undefined {
-  return (window as unknown as { go?: { backend?: { App?: WailsZapretExt } } })?.go?.backend?.App;
+function getDPIExt(): WailsDPIExt | undefined {
+  return (window as unknown as { go?: { backend?: { App?: WailsDPIExt } } })?.go?.backend?.App;
 }
 
 const DEFAULT_ZAPRET_STRATEGIES = sortZapretStrategies([
@@ -50,6 +66,27 @@ const DEFAULT_ZAPRET_STRATEGIES = sortZapretStrategies([
   'general (MGTS).bat',
 ]);
 
+const DEFAULT_BYEDPI_STRATEGIES: ByeDPIStrategyPreset[] = [
+  {
+    id: 'win_default',
+    name: 'Win Default (byedpi.bat) · Split + Disorder + TLSRec',
+    args: '--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s',
+    usesSni: false,
+  },
+  {
+    id: 'bbdpi_01',
+    name: 'BBDPI #01 · Fake -200 + Split/Disorder Auto',
+    args: '-s3:5:2+sm -f-200 -Qr -a1 -At,r,s -d1 -s4+sm -s8+sm -d10:3:4+sm -a1 -At,r,s -o2 -f-30 -At,r,s -Mh -r6+s -s2:7:2+sm -s16:6:3+sm -f-250 -a1 -At,r,s -s3+sm -s6+sm -s7+sm -q30+sm -a1',
+    usesSni: false,
+  },
+  {
+    id: 'bbdpi_05',
+    name: 'BBDPI #05 · Fake SNI ({sni}) + Fake -204 Auto',
+    args: '-n {sni} -Qr -s1+sm -f-204 -a1 -At,r,s -d1 -s3+s -s5+s -a1 -At,r,s -o2 -f-43 -a1 -At,r,s -r6 -Mh -s1+s -s3+sm -a1',
+    usesSni: true,
+  },
+];
+
 function makeZapretServer(strategy?: string): Server {
   const cleanStrat = (strategy || 'general (ALT).bat').replace(/\.bat$/i, '');
   return {
@@ -59,6 +96,18 @@ function makeZapretServer(strategy?: string): Server {
     password: '',
     icon: 'bolt',
     kind: 'zapret',
+  };
+}
+
+function makeByeDPIServer(strategyName?: string): Server {
+  const shortName = (strategyName || 'Win Default').split('·')[0].trim();
+  return {
+    id: BYEDPI_SERVER_ID,
+    name: `ByeDPI · ${shortName}`,
+    host: 'byedpi://local',
+    password: '',
+    icon: 'shield',
+    kind: 'byedpi',
   };
 }
 
@@ -160,6 +209,7 @@ function PowerButton({ theme, tunnelState, isActive, isSpinning, linkFlash, sele
 function ServerSelector({
   servers, selected, listOpen, onToggleList, onSelect, onIconClick, onEdit,
   isZapret, zapretStrategies, zapretStrategy, zapretFound, zapretSummaries, onChangeZapretStrategy, onOpenZapretSettings,
+  isByeDPI, byedpiStrategies, byedpiStrategy, byedpiFound, byedpiSni, byedpiSummaries, onChangeByeDPIStrategy, onOpenByeDPISettings,
 }: {
   servers: Server[]; selected: Server | null; listOpen: boolean;
   onToggleList: () => void; onSelect: (s: Server) => void;
@@ -167,6 +217,9 @@ function ServerSelector({
   isZapret: boolean; zapretStrategies: string[]; zapretStrategy: string; zapretFound: boolean;
   zapretSummaries: Record<string, ZapretStrategySummary>;
   onChangeZapretStrategy: (strat: string) => void; onOpenZapretSettings: () => void;
+  isByeDPI: boolean; byedpiStrategies: ByeDPIStrategyPreset[]; byedpiStrategy: string; byedpiFound: boolean;
+  byedpiSni: string; byedpiSummaries: Record<string, ZapretStrategySummary>;
+  onChangeByeDPIStrategy: (stratId: string) => void; onOpenByeDPISettings: () => void;
 }) {
   return (
     <div className="status-bar">
@@ -200,10 +253,45 @@ function ServerSelector({
         </div>
       )}
 
+      {isByeDPI && !listOpen && (
+        <div className="zapret-bar">
+          <span className="zapret-bar-label" title={byedpiFound ? 'ciadpi.exe найден' : 'Установите ciadpi.exe в настройках ByeDPI'}>
+            <span className={`zapret-dot${byedpiFound ? ' zapret-dot--ok' : ''}`} />
+            Стратегия:
+          </span>
+          <select
+            className="zapret-select"
+            aria-label="Стратегия ByeDPI"
+            value={byedpiStrategy}
+            onChange={e => onChangeByeDPIStrategy(e.target.value)}
+          >
+            {byedpiStrategies.map(st => (
+              <option key={st.id} value={st.id}>
+                {formatByeDPIStrategyLabel(st, byedpiSummaries)}
+              </option>
+            ))}
+          </select>
+          <span className="byedpi-sni-pill" title={`Текущий Fake SNI для {sni}: ${byedpiSni}`}>
+            {byedpiSni}
+          </span>
+          <button
+            type="button"
+            className="zapret-cfg-btn"
+            onClick={onOpenByeDPISettings}
+            title="Настроить ByeDPI (ciadpi.exe), SNI, свои стратегии и тестирование"
+            aria-label="Настроить ByeDPI"
+          >
+            <IconSettings2 size={15} stroke={2} />
+          </button>
+        </div>
+      )}
+
       {listOpen && servers.length > 0 && (
         <div className="server-list">
           {servers.map(s => {
             const builtInZapret = s.id === ZAPRET_SERVER_ID || s.kind === 'zapret';
+            const builtInByeDPI = s.id === BYEDPI_SERVER_ID || s.kind === 'byedpi';
+            const builtInDPI = builtInZapret || builtInByeDPI;
             return (
               <div
                 key={s.id}
@@ -219,7 +307,7 @@ function ServerSelector({
                   className="server-icon-btn"
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (!builtInZapret) onIconClick(e, s);
+                    if (!builtInDPI) onIconClick(e, s);
                   }}
                   aria-label="Выбрать иконку"
                 >
@@ -230,6 +318,9 @@ function ServerSelector({
                 </span>
                 {builtInZapret && (
                   <span className="zapret-tag">DPI</span>
+                )}
+                {builtInByeDPI && (
+                  <span className="zapret-tag zapret-tag--byedpi">BYEDPI</span>
                 )}
                 {s.ping != null && (
                   <span className="status-ping">
@@ -243,11 +334,12 @@ function ServerSelector({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (builtInZapret) onOpenZapretSettings();
+                    else if (builtInByeDPI) onOpenByeDPISettings();
                     else onEdit(s);
                   }}
-                  aria-label={builtInZapret ? 'Настройки Zapret' : 'Редактировать'}
+                  aria-label={builtInZapret ? 'Настройки Zapret' : builtInByeDPI ? 'Настройки ByeDPI' : 'Редактировать'}
                 >
-                  {builtInZapret ? <IconSettings2 size={15} stroke={2} /> : <IconPencil size={15} stroke={2} />}
+                  {builtInDPI ? <IconSettings2 size={15} stroke={2} /> : <IconPencil size={15} stroke={2} />}
                 </button>
               </div>
             );
@@ -259,6 +351,7 @@ function ServerSelector({
         <ServerIcon iconKey={selected?.icon} size={20} />
         <span className="status-name">{selected ? selected.name : 'Нет серверов'}</span>
         {isZapret && <span className="zapret-tag">DPI</span>}
+        {isByeDPI && <span className="zapret-tag zapret-tag--byedpi">BYEDPI</span>}
         {selected?.ping != null && (
           <span className="status-ping">
             <span className="ping-dot" style={{ background: pingColor(selected.ping) }} />
@@ -314,13 +407,29 @@ export default function Connect() {
   const [zapretFound, setZapretFound] = useState<boolean>(false);
   const [zapretSummaries, setZapretSummaries] = useState<Record<string, ZapretStrategySummary>>({});
 
+  const [byedpiStrategy, setByeDPIStrategy] = useState<string>(
+    () => settingsStore.get().byedpiStrategy || 'win_default',
+  );
+  const [byedpiStrategies, setByeDPIStrategies] = useState<ByeDPIStrategyPreset[]>(DEFAULT_BYEDPI_STRATEGIES);
+  const [byedpiFound, setByeDPIFound] = useState<boolean>(false);
+  const [byedpiSni, setByeDPISni] = useState<string>(
+    () => settingsStore.get().byedpiSni || 'www.google.com',
+  );
+  const [byedpiSummaries, setByeDPISummaries] = useState<Record<string, ZapretStrategySummary>>({});
+
+  const currentByeDPIPreset = useMemo(
+    () => byedpiStrategies.find(st => st.id === byedpiStrategy) ?? byedpiStrategies[0],
+    [byedpiStrategies, byedpiStrategy],
+  );
+
   const zapretServer = useMemo(() => makeZapretServer(zapretStrategy), [zapretStrategy]);
-  const allServers = useMemo(() => [zapretServer, ...servers], [zapretServer, servers]);
+  const byedpiServer = useMemo(() => makeByeDPIServer(currentByeDPIPreset?.name), [currentByeDPIPreset?.name]);
+  const allServers = useMemo(() => [zapretServer, byedpiServer, ...servers], [zapretServer, byedpiServer, servers]);
 
   const [selectedId, setSelectedId] = useState<string>(() => {
     const lastId = serverStore.getLastSelectedId();
     const saved = serverStore.getAll();
-    if (lastId === ZAPRET_SERVER_ID) return ZAPRET_SERVER_ID;
+    if (lastId === ZAPRET_SERVER_ID || lastId === BYEDPI_SERVER_ID) return lastId;
     if (lastId && saved.some(s => s.id === lastId)) return lastId;
     return ZAPRET_SERVER_ID;
   });
@@ -330,12 +439,14 @@ export default function Connect() {
     [allServers, selectedId, zapretServer],
   );
   const isZapret = selected.id === ZAPRET_SERVER_ID || selected.kind === 'zapret';
+  const isByeDPI = selected.id === BYEDPI_SERVER_ID || selected.kind === 'byedpi';
+  const isDPIBypass = isZapret || isByeDPI;
 
   const [listOpen, setListOpen] = useState(false);
 
-  const refreshZapretInfo = useCallback(async () => {
+  const refreshDPIInfo = useCallback(async () => {
     try {
-      const ext = getZapretExt();
+      const ext = getDPIExt();
       if (ext?.GetZapretInfo) {
         const info = await ext.GetZapretInfo();
         setZapretFound(!!info.found);
@@ -350,17 +461,38 @@ export default function Connect() {
         const sumMap = await ext.GetZapretTestSummaries();
         if (sumMap) setZapretSummaries(sumMap);
       }
+      if (ext?.GetByeDPIInfo) {
+        const bInfo = await ext.GetByeDPIInfo();
+        setByeDPIFound(!!bInfo.found);
+        if (Array.isArray(bInfo.strategies) && bInfo.strategies.length > 0) {
+          setByeDPIStrategies(bInfo.strategies);
+        }
+        if (bInfo.selected) {
+          setByeDPIStrategy(bInfo.selected);
+        }
+        if (bInfo.sni) {
+          setByeDPISni(bInfo.sni);
+        }
+      }
+      if (ext?.GetByeDPITestSummaries) {
+        const bSumMap = await ext.GetByeDPITestSummaries();
+        if (bSumMap) setByeDPISummaries(bSumMap);
+      }
     } catch {
       // ignore outside Wails
     }
   }, []);
 
   useEffect(() => {
-    void refreshZapretInfo();
-    const onSumUpdated = () => { void refreshZapretInfo(); };
+    void refreshDPIInfo();
+    const onSumUpdated = () => { void refreshDPIInfo(); };
     window.addEventListener('mwpwdtt:zapret-summaries-updated', onSumUpdated);
-    return () => window.removeEventListener('mwpwdtt:zapret-summaries-updated', onSumUpdated);
-  }, [refreshZapretInfo]);
+    window.addEventListener('mwpwdtt:byedpi-summaries-updated', onSumUpdated);
+    return () => {
+      window.removeEventListener('mwpwdtt:zapret-summaries-updated', onSumUpdated);
+      window.removeEventListener('mwpwdtt:byedpi-summaries-updated', onSumUpdated);
+    };
+  }, [refreshDPIInfo]);
 
   useEffect(() => {
     ListProfiles().then(profiles => {
@@ -471,6 +603,7 @@ export default function Connect() {
 
     const s = settingsStore.get();
     const curIsZapret = cur.id === ZAPRET_SERVER_ID || cur.kind === 'zapret';
+    const curIsByeDPI = cur.id === BYEDPI_SERVER_ID || cur.kind === 'byedpi';
 
     if (curIsZapret) {
       tunnelStore.set('connecting');
@@ -480,6 +613,31 @@ export default function Connect() {
           mode: 'zapret',
           zapretDir: s.zapretDir || '',
           zapretStrategy: s.zapretStrategy || zapretStrategy,
+          proxyMode: !!s.proxyMode,
+          proxyPort: s.proxyPort || 10808,
+        } as never);
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        logStore.push('ERROR', msg);
+        toastStore.show(msg, 6000);
+        tunnelStore.set('idle');
+      } finally {
+        connectingRef.current = false;
+      }
+      return;
+    }
+
+    if (curIsByeDPI) {
+      tunnelStore.set('connecting');
+      logStore.clear();
+      try {
+        const sysProxy = s.byedpiSystemProxy !== false;
+        await WailsConnect({
+          mode: 'byedpi',
+          byedpiDir: s.byedpiDir || '',
+          byedpiStrategy: s.byedpiStrategy || byedpiStrategy,
+          byedpiSni: s.byedpiSni || byedpiSni,
+          byedpiSystemProxy: sysProxy,
           proxyMode: !!s.proxyMode,
           proxyPort: s.proxyPort || 10808,
         } as never);
@@ -532,14 +690,16 @@ export default function Connect() {
   const handleTunnel = async () => {
     const cur = selectedRef.current;
     if (!cur) return;
-    const curIsZapret = cur.id === ZAPRET_SERVER_ID || cur.kind === 'zapret';
+    const curIsDPI =
+      cur.id === ZAPRET_SERVER_ID || cur.kind === 'zapret' ||
+      cur.id === BYEDPI_SERVER_ID || cur.kind === 'byedpi';
     if (tunnelState === 'idle') {
-      if (!curIsZapret && Date.now() < reconnectAtRef.current) {
+      if (!curIsDPI && Date.now() < reconnectAtRef.current) {
         const secs = Math.ceil((reconnectAtRef.current - Date.now()) / 1000);
         toastStore.show(`Подождите ${secs} сек.`, 2000);
         return;
       }
-      if (!curIsZapret) {
+      if (!curIsDPI) {
         toastStore.show('Убедитесь что другие VPN отключены', 4000);
       }
       await doConnect();
@@ -551,7 +711,7 @@ export default function Connect() {
         // ignore
       } finally {
         tunnelStore.set('idle');
-        if (!curIsZapret) {
+        if (!curIsDPI) {
           reconnectAtRef.current = Date.now() + 4000;
         }
       }
@@ -580,7 +740,7 @@ export default function Connect() {
     const curSettings = settingsStore.get();
     settingsStore.save({ ...curSettings, zapretStrategy: nextStrat });
     try {
-      await getZapretExt()?.SetZapretConfig?.(curSettings.zapretDir || '', nextStrat);
+      await getDPIExt()?.SetZapretConfig?.(curSettings.zapretDir || '', nextStrat);
     } catch {
       // ignore
     }
@@ -588,6 +748,33 @@ export default function Connect() {
       pendingReconnectRef.current = true;
       tunnelStore.set('disconnecting');
       toastStore.show(`Перезапуск Zapret со стратегией ${nextStrat.replace(/\.bat$/i, '')}...`, 2800);
+      try {
+        await WailsDisconnect();
+      } finally {
+        tunnelStore.set('idle');
+      }
+    }
+  };
+
+  const handleChangeByeDPIStrategy = async (nextStratId: string) => {
+    setByeDPIStrategy(nextStratId);
+    const curSettings = settingsStore.get();
+    settingsStore.save({ ...curSettings, byedpiStrategy: nextStratId });
+    try {
+      await getDPIExt()?.SetByeDPIConfig?.(
+        curSettings.byedpiDir || '',
+        nextStratId,
+        curSettings.byedpiSni || byedpiSni,
+        curSettings.byedpiSystemProxy !== false,
+      );
+    } catch {
+      // ignore
+    }
+    if (isByeDPI && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting')) {
+      pendingReconnectRef.current = true;
+      tunnelStore.set('disconnecting');
+      const presetName = byedpiStrategies.find(st => st.id === nextStratId)?.name || nextStratId;
+      toastStore.show(`Перезапуск ByeDPI со стратегией ${presetName}...`, 2800);
       try {
         await WailsDisconnect();
       } finally {
@@ -660,8 +847,10 @@ export default function Connect() {
       setProxyMode(!!s.proxyMode);
       setProxyPort(s.proxyPort || 10808);
       if (s.zapretStrategy) setZapretStrategy(s.zapretStrategy);
+      if (s.byedpiStrategy) setByeDPIStrategy(s.byedpiStrategy);
+      if (s.byedpiSni) setByeDPISni(s.byedpiSni);
       void refreshSplitState();
-      void refreshZapretInfo();
+      void refreshDPIInfo();
     });
     const unsubReconnect = onProxyReconnect(() => {
       const curState = tunnelStore.get();
@@ -680,7 +869,7 @@ export default function Connect() {
       unsubReconnect();
       window.removeEventListener('mwpwdtt:split-changed', onSplitChanged);
     };
-  }, [refreshSplitState, refreshZapretInfo]);
+  }, [refreshSplitState, refreshDPIInfo]);
 
   useEffect(() => {
     if (tunnelState !== 'idle' || !pendingReconnectRef.current) return;
@@ -780,7 +969,7 @@ export default function Connect() {
 
   const isActive = tunnelState === 'connected';
   const isSpinning = tunnelState === 'connecting';
-  const splitActive = splitSupported && splitEnabled && !proxyMode && !isZapret;
+  const splitActive = splitSupported && splitEnabled && !proxyMode && !isDPIBypass;
 
   return (
     <>
@@ -797,7 +986,7 @@ export default function Connect() {
             {proxyMode && <span className="mode-check-port">:{proxyPort}</span>}
           </label>
 
-          {splitSupported && !isZapret && (
+          {splitSupported && !isDPIBypass && (
             <label
               className={`mode-check${splitActive ? ' mode-check--split' : ''}${proxyMode ? ' mode-check--paused' : ''}`}
               title={proxyMode ? 'Приостановлено на время работы режима прокси для mihomo' : 'Маршрутизация отдельных приложений (Split Tunneling)'}
@@ -836,7 +1025,7 @@ export default function Connect() {
           {proxyMode && (
             <span className={`mode-indicator mode-indicator--proxy${isActive ? ' mode-indicator--live' : ''}`}>
               <span className="mode-dot" />
-              SOCKS5 · 127.0.0.1:{proxyPort} · {isActive ? (isZapret ? 'ZAPRET' : 'VPN') : 'DIRECT'}
+              SOCKS5 · 127.0.0.1:{proxyPort} · {isActive ? (isZapret ? 'ZAPRET' : isByeDPI ? 'BYEDPI' : 'VPN') : 'DIRECT'}
             </span>
           )}
           {!proxyMode && isZapret && (
@@ -845,7 +1034,13 @@ export default function Connect() {
               Zapret DPI · {zapretStrategy.replace(/\.bat$/i, '')}
             </span>
           )}
-          {!proxyMode && !isZapret && splitActive && (
+          {!proxyMode && isByeDPI && (
+            <span className={`mode-indicator mode-indicator--byedpi${isActive ? ' mode-indicator--live' : ''}`}>
+              <span className="mode-dot" />
+              ByeDPI · {(currentByeDPIPreset?.name || byedpiStrategy).split('·')[0].trim()} · SNI: {byedpiSni}
+            </span>
+          )}
+          {!proxyMode && !isDPIBypass && splitActive && (
             <span className={`mode-indicator mode-indicator--split${isActive ? ' mode-indicator--live' : ''}`}>
               <span className="mode-dot" />
               Split Tunneling
@@ -867,7 +1062,15 @@ export default function Connect() {
           zapretFound={zapretFound}
           zapretSummaries={zapretSummaries}
           onChangeZapretStrategy={st => void handleChangeZapretStrategy(st)}
-          onOpenZapretSettings={() => navigate('/mw-settings')}
+          onOpenZapretSettings={() => navigate('/mw-settings?tab=zapret')}
+          isByeDPI={isByeDPI}
+          byedpiStrategies={byedpiStrategies}
+          byedpiStrategy={byedpiStrategy}
+          byedpiFound={byedpiFound}
+          byedpiSni={byedpiSni}
+          byedpiSummaries={byedpiSummaries}
+          onChangeByeDPIStrategy={st => void handleChangeByeDPIStrategy(st)}
+          onOpenByeDPISettings={() => navigate('/mw-settings?tab=byedpi')}
         />
 
         {addServerOpen && <AddServer onClose={() => setAddServerOpen(false)} onAdd={handleAdd} />}

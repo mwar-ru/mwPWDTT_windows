@@ -19,6 +19,7 @@ type Bridge struct {
 	core         *core.Core
 	running      bool
 	zapretActive bool
+	byedpiActive bool
 	lastParams   ConnectParams
 	logFile      *LogFile // полный лог сессии
 	session      uint64   // номер сессии; stale forwardEvents не должен трогать новую
@@ -28,7 +29,7 @@ func NewBridge(ctx context.Context, store *Store, onEvent func(string, ...any)) 
 	return &Bridge{ctx: ctx, store: store, onEvent: onEvent}
 }
 
-// Connect подключается к серверу (WDTT или внешний Zapret).
+// Connect подключается к серверу (WDTT, Zapret или ByeDPI).
 func (b *Bridge) Connect(params ConnectParams) error {
 	b.mu.Lock()
 	if b.running {
@@ -37,26 +38,43 @@ func (b *Bridge) Connect(params ConnectParams) error {
 		return fmt.Errorf("already running")
 	}
 	isZapret := params.Mode == "zapret"
+	isByeDPI := params.Mode == "byedpi"
 	// Сразу помечаем как running чтобы заблокировать параллельные вызовы
 	b.running = true
 	b.zapretActive = isZapret
+	b.byedpiActive = isByeDPI
 	b.lastParams = params
 	b.session++
 	sessID := b.session
 	b.mu.Unlock()
 
 	if isZapret {
+		byedpi.Stop()
+		wg.DeactivateCustomDialer()
+		if b.store != nil {
+			disableWindowsSystemProxy(b.store.Dir())
+		}
 		return b.connectZapret(params, sessID)
 	}
+	if isByeDPI {
+		zapret.Stop()
+		return b.connectByeDPI(params, sessID)
+	}
 
-	// Гарантированно останавливаем winws.exe при переключении на обычный WDTT сервер
+	// Гарантированно останавливаем winws.exe / ciadpi.exe при переключении на обычный WDTT сервер
 	zapret.Stop()
+	byedpi.Stop()
+	wg.DeactivateCustomDialer()
+	if b.store != nil {
+		disableWindowsSystemProxy(b.store.Dir())
+	}
 
 	// resetRunning сбрасывает флаг при любой ошибке до запуска forwardEvents
 	resetRunning := func() {
 		b.mu.Lock()
 		b.running = false
 		b.zapretActive = false
+		b.byedpiActive = false
 		b.mu.Unlock()
 	}
 
@@ -109,6 +127,7 @@ func (b *Bridge) Connect(params ConnectParams) error {
 		}
 		b.running = false
 		b.zapretActive = false
+		b.byedpiActive = false
 		b.mu.Unlock()
 		return fmt.Errorf("core start: %w", err)
 	}
@@ -175,6 +194,95 @@ func (b *Bridge) connectZapret(params ConnectParams, sessID uint64) error {
 	return nil
 }
 
+func (b *Bridge) connectByeDPI(params ConnectParams, sessID uint64) error {
+	settings := b.store.LoadSettings()
+	if strings.TrimSpace(params.ByeDPIDir) != "" {
+		settings.ByeDPIDir = strings.TrimSpace(params.ByeDPIDir)
+	}
+	if strings.TrimSpace(params.ByeDPIStrategy) != "" {
+		settings.ByeDPIStrategy = strings.TrimSpace(params.ByeDPIStrategy)
+	}
+	if strings.TrimSpace(params.ByeDPISNI) != "" {
+		settings.ByeDPISNI = strings.TrimSpace(params.ByeDPISNI)
+	}
+	if params.ByeDPISystemProxy != nil {
+		settings.ByeDPISystemProxy = params.ByeDPISystemProxy
+	}
+
+	b.onEvent("state_changed", "connecting")
+
+	ciadpiAddr, err := byedpi.Start(settings, DefaultByeDPIInternalPort, func(level, msg string) {
+		b.onEvent("log", level, msg)
+	}, func(waitErr error) {
+		b.mu.Lock()
+		current := b.session == sessID && b.running
+		if current {
+			b.running = false
+			b.byedpiActive = false
+		}
+		b.mu.Unlock()
+		if current {
+			if b.store != nil {
+				disableWindowsSystemProxy(b.store.Dir())
+			}
+			wg.DeactivateCustomDialer()
+			if waitErr != nil {
+				b.onEvent("log", "WARN", fmt.Sprintf("[ByeDPI] Процесс ciadpi.exe завершился: %v", waitErr))
+			} else {
+				b.onEvent("log", "INFO", "[ByeDPI] Процесс ciadpi.exe остановлен")
+			}
+			b.onEvent("state_changed", "disconnected")
+		}
+	})
+	if err != nil {
+		b.mu.Lock()
+		if b.session == sessID {
+			b.running = false
+			b.byedpiActive = false
+		}
+		b.mu.Unlock()
+		b.onEvent("state_changed", "disconnected")
+		return err
+	}
+
+	port := normalizeProxyPort(params.ProxyPort)
+	wg.SetProxyMode(params.ProxyMode, port)
+	localProxyAddr, pErr := wg.ActivateCustomDialer(port, byedpiSocksDialer{socksAddr: ciadpiAddr})
+	if pErr != nil {
+		byedpi.Stop()
+		b.mu.Lock()
+		if b.session == sessID {
+			b.running = false
+			b.byedpiActive = false
+		}
+		b.mu.Unlock()
+		b.onEvent("state_changed", "disconnected")
+		return fmt.Errorf("запуск локального прокси 127.0.0.1:%d для ByeDPI: %w", port, pErr)
+	}
+
+	if params.ProxyMode {
+		if b.store != nil {
+			disableWindowsSystemProxy(b.store.Dir())
+		}
+		b.onEvent("log", "INFO", fmt.Sprintf("[ByeDPI] SOCKS5 %s активен для mihomo (трафик через ciadpi.exe %s)", localProxyAddr, ciadpiAddr))
+	} else if resolveByeDPISystemProxySetting(settings) {
+		cfgDir := ""
+		if b.store != nil {
+			cfgDir = b.store.Dir()
+		}
+		if err := enableWindowsSystemProxy(cfgDir, localProxyAddr); err != nil {
+			b.onEvent("log", "WARN", fmt.Sprintf("[ByeDPI] Не удалось включить системный прокси Windows (%s): %v", localProxyAddr, err))
+		} else {
+			b.onEvent("log", "INFO", fmt.Sprintf("[ByeDPI] Системный прокси Windows переключён на %s (SOCKS5 + HTTP CONNECT → ciadpi.exe)", localProxyAddr))
+		}
+	} else {
+		b.onEvent("log", "INFO", fmt.Sprintf("[ByeDPI] Локальный прокси %s (SOCKS5 + HTTP CONNECT) и %s (ciadpi.exe) запущены без системного прокси", localProxyAddr, ciadpiAddr))
+	}
+
+	b.onEvent("state_changed", "connected")
+	return nil
+}
+
 func (b *Bridge) Disconnect() {
 	b.mu.Lock()
 	c := b.core
@@ -182,6 +290,7 @@ func (b *Bridge) Disconnect() {
 	b.session++
 	b.running = false
 	b.zapretActive = false
+	b.byedpiActive = false
 	b.core = nil
 	if b.logFile != nil {
 		b.logFile.Close()
@@ -193,6 +302,16 @@ func (b *Bridge) Disconnect() {
 		log.Printf("[BRIDGE] Процесс Zapret (winws.exe) остановлен")
 		b.onEvent("log", "INFO", "[Zapret] Остановлен")
 	}
+	if byedpi.Stop() {
+		log.Printf("[BRIDGE] Процесс ByeDPI (ciadpi.exe) остановлен")
+		b.onEvent("log", "INFO", "[ByeDPI] Остановлен")
+	}
+	if b.store != nil {
+		if disableWindowsSystemProxy(b.store.Dir()) {
+			b.onEvent("log", "INFO", "[ByeDPI] Системный прокси Windows восстановлен")
+		}
+	}
+	wg.DeactivateCustomDialer()
 
 	// Tear down WireGuard interface immediately — don't wait for core shutdown
 	wg.Teardown()
@@ -216,6 +335,12 @@ func (b *Bridge) IsZapretActive() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.running && b.zapretActive
+}
+
+func (b *Bridge) IsByeDPIActive() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.running && b.byedpiActive
 }
 
 func (b *Bridge) LastParams() ConnectParams {
@@ -300,6 +425,7 @@ func (b *Bridge) forwardEvents(events <-chan core.Event, sessID uint64) {
 	if current {
 		b.running = false
 		b.zapretActive = false
+		b.byedpiActive = false
 		b.core = nil
 		if b.logFile != nil {
 			b.logFile.Close()

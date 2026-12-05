@@ -64,6 +64,14 @@ func DetectPhysicalIfIndex() uint32 {
 	return 0
 }
 
+// DetectPhysicalIPv4 returns the IPv4 address of the active physical NIC ("" if unknown).
+func DetectPhysicalIPv4() string {
+	if info := detectPhysicalInterface(); info != nil && info.IPv4.IsValid() && !isFakeIPAddr(info.IPv4) {
+		return info.IPv4.String()
+	}
+	return ""
+}
+
 func nextZapretProxyPort() int {
 	span := uint32(ZapretProxyPortMax - ZapretProxyPortMin + 1)
 	idx := atomic.AddUint32(&zapretPortCursor, 1)

@@ -44,7 +44,7 @@ func (w *WG) SyncProxyStandby(enabled bool, port int) error {
 	w.proxyPort = port
 
 	if !enabled {
-		if w.activeSocks != nil && !w.proxyActive {
+		if w.activeSocks != nil && !w.proxyActive && !w.customDialerActive {
 			_ = w.activeSocks.Close()
 			w.activeSocks = nil
 		}
@@ -54,6 +54,9 @@ func (w *WG) SyncProxyStandby(enabled bool, port int) error {
 	wantAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	if w.activeSocks != nil {
 		if w.activeSocks.listenAddr == wantAddr {
+			if !w.proxyActive && !w.customDialerActive {
+				w.activeSocks.SetDialer(directDialer{}, false)
+			}
 			return nil
 		}
 		d := w.activeSocks.getDialer()
@@ -77,11 +80,61 @@ func (w *WG) SyncProxyStandby(enabled bool, port int) error {
 	return nil
 }
 
+// ActivateCustomDialer starts (or hot-swaps) the local 127.0.0.1:<port> proxy server
+// with a custom upstream dialer (such as ByeDPI ciadpi.exe SOCKS5 dialer).
+func (w *WG) ActivateCustomDialer(port int, d tunnelDialer) (string, error) {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+
+	port = normalizeProxyPort(port)
+	w.proxyPort = port
+	wantAddr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	if w.activeSocks != nil && w.activeSocks.listenAddr == wantAddr {
+		w.activeSocks.SetDialer(d, true)
+		w.customDialerActive = true
+		return w.activeSocks.Addr(), nil
+	}
+	if w.activeSocks != nil {
+		_ = w.activeSocks.Close()
+		w.activeSocks = nil
+	}
+	srv, err := startSocks5Server(wantAddr, d)
+	if err != nil {
+		return "", err
+	}
+	srv.SetOnClientActive(SetProxyClientActive)
+	w.activeSocks = srv
+	w.customDialerActive = true
+	return srv.Addr(), nil
+}
+
+// DeactivateCustomDialer restores the local proxy server to direct standby (if proxyMode is ON)
+// or closes the listener completely (if proxyMode is OFF).
+func (w *WG) DeactivateCustomDialer() {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+
+	if !w.customDialerActive {
+		return
+	}
+	w.customDialerActive = false
+	if w.activeSocks != nil {
+		if w.proxyMode {
+			w.activeSocks.SetDialer(directDialer{}, true)
+		} else if !w.proxyActive {
+			_ = w.activeSocks.Close()
+			w.activeSocks = nil
+		}
+	}
+}
+
 // StopProxyServer unconditionally closes the local SOCKS5 listener (e.g. on app exit).
 func (w *WG) StopProxyServer() {
 	w.stateMu.Lock()
 	defer w.stateMu.Unlock()
 	w.proxyMode = false
+	w.customDialerActive = false
 	if w.activeSocks != nil {
 		_ = w.activeSocks.Close()
 		w.activeSocks = nil

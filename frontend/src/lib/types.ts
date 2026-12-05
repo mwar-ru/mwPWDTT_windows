@@ -1,4 +1,5 @@
 export const ZAPRET_SERVER_ID = '__zapret_default__';
+export const BYEDPI_SERVER_ID = '__byedpi_default__';
 
 export interface Server {
   id: string;
@@ -10,7 +11,7 @@ export interface Server {
   icon?: string;
   hashes?: [string, string, string, string];
   power?: number;
-  kind?: 'wdtt' | 'zapret';
+  kind?: 'wdtt' | 'zapret' | 'byedpi';
 }
 
 export interface ZapretInfo {
@@ -20,6 +21,35 @@ export interface ZapretInfo {
   winwsPath: string;
   strategies: string[];
   selected: string;
+  installedVersion?: string;
+  recommendedVersion?: string;
+  latestVersion?: string;
+  updateAvailable?: boolean;
+  updateError?: string;
+  releasesUrl?: string;
+}
+
+export interface ByeDPIStrategyPreset {
+  id: string;
+  name: string;
+  args: string;
+  usesSni: boolean;
+  custom?: boolean;
+}
+
+export interface ByeDPIInfo {
+  resolvedDir: string;
+  customDir: string;
+  found: boolean;
+  ciadpiPath: string;
+  strategies: ByeDPIStrategyPreset[];
+  selected: string;
+  selectedName: string;
+  selectedArgs: string;
+  effectiveArgs: string;
+  sni: string;
+  sniPresets: string[];
+  systemProxy: boolean;
   installedVersion?: string;
   recommendedVersion?: string;
   latestVersion?: string;
@@ -138,6 +168,20 @@ export function formatZapretStrategyLabel(
   return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}`;
 }
 
+export function formatByeDPIStrategyLabel(
+  preset: ByeDPIStrategyPreset,
+  summaries?: Record<string, ZapretStrategySummary>,
+): string {
+  const sniTag = preset.usesSni ? ' [SNI]' : '';
+  const base = `${preset.custom ? '✎ ' : ''}${preset.name}${sniTag}`;
+  if (!summaries) return base;
+  const sum = summaries[preset.id];
+  if (!sum || sum.totalChecks <= 0) return base;
+  const bestStar = sum.best ? '★ ' : '';
+  const pingPart = sum.avgPingMs > 0 ? ` · ${sum.avgPingMs} мс` : '';
+  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}`;
+}
+
 export interface AppSettings {
   autoStart: boolean;
   obfsMode: 'audio' | 'video';
@@ -149,6 +193,10 @@ export interface AppSettings {
   startMinimized?: boolean;
   zapretDir?: string;
   zapretStrategy?: string;
+  byedpiDir?: string;
+  byedpiStrategy?: string;
+  byedpiSni?: string;
+  byedpiSystemProxy?: boolean;
 }
 
 export type TunnelState = 'idle' | 'connecting' | 'connected' | 'disconnecting';

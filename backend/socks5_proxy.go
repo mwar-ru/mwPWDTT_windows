@@ -272,14 +272,25 @@ func (s *socks5Server) acceptLoop() {
 func (s *socks5Server) handleConn(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
+	first := make([]byte, 1)
+	if _, err := io.ReadFull(c, first); err != nil {
+		return
+	}
+	if first[0] != 0x05 {
+		if isHTTPMethodFirstByte(first[0]) {
+			s.handleHTTPProxyConn(c, first[0])
+		}
+		return
+	}
+
+	nMethodsBuf := make([]byte, 1)
+	if _, err := io.ReadFull(c, nMethodsBuf); err != nil {
 		return
 	}
 	s.noteClientConnected()
 	defer s.noteClientDisconnected()
 
-	methods := make([]byte, hdr[1])
+	methods := make([]byte, nMethodsBuf[0])
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return
 	}
@@ -316,6 +327,201 @@ func (s *socks5Server) handleConn(c net.Conn) {
 		s.handleUDPAssociate(c)
 	default:
 		sendSocksReply(c, 0x07, net.IPv4zero, 0)
+	}
+}
+
+func isHTTPMethodFirstByte(b byte) bool {
+	switch b {
+	case 'C', 'G', 'P', 'H', 'O', 'D', 'T', 'c', 'g', 'p', 'h', 'o', 'd', 't':
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *socks5Server) handleHTTPProxyConn(c net.Conn, firstByte byte) {
+	buf := make([]byte, 16384)
+	buf[0] = firstByte
+	n := 1
+	headerEnd := -1
+	for n < len(buf) {
+		rn, err := c.Read(buf[n:])
+		if rn > 0 {
+			n += rn
+			if idx := bytes.Index(buf[:n], []byte("\r\n\r\n")); idx >= 0 {
+				headerEnd = idx + 4
+				break
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+	if headerEnd < 0 {
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+
+	rawHeader := string(buf[:headerEnd])
+	restPayload := buf[headerEnd:n]
+
+	lines := strings.Split(rawHeader, "\r\n")
+	if len(lines) == 0 {
+		return
+	}
+	parts := strings.Fields(lines[0])
+	if len(parts) < 2 {
+		return
+	}
+	method := strings.ToUpper(parts[0])
+	targetURI := parts[1]
+	protoVer := "HTTP/1.1"
+	if len(parts) >= 3 {
+		protoVer = parts[2]
+	}
+
+	if method == "CONNECT" {
+		s.noteClientConnected()
+		defer s.noteClientDisconnected()
+
+		host, portStr, err := net.SplitHostPort(targetURI)
+		if err != nil {
+			host = targetURI
+			portStr = "443"
+		}
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum <= 0 || portNum > 65535 {
+			portNum = 443
+		}
+
+		d := s.getDialer()
+		dialCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+		defer cancel()
+
+		up, err := d.DialContext(dialCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(portNum)))
+		if err != nil {
+			_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
+			return
+		}
+		if !s.trackCloser(up) {
+			return
+		}
+		defer func() {
+			s.untrackCloser(up)
+			_ = up.Close()
+		}()
+
+		if _, err := c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			return
+		}
+		if len(restPayload) > 0 {
+			if _, err := up.Write(restPayload); err != nil {
+				return
+			}
+		}
+
+		done := make(chan struct{}, 2)
+		go func() {
+			_, _ = io.Copy(up, c)
+			done <- struct{}{}
+		}()
+		go func() {
+			_, _ = io.Copy(c, up)
+			done <- struct{}{}
+		}()
+		select {
+		case <-done:
+		case <-s.ctx.Done():
+		}
+		return
+	}
+
+	// Plain HTTP proxy request (e.g. GET http://host/path HTTP/1.1)
+	hostHeader := extractHTTPHostHeader(buf[:headerEnd])
+	host := hostHeader
+	portStr := "80"
+	relPath := targetURI
+
+	if strings.HasPrefix(strings.ToLower(targetURI), "http://") {
+		withoutScheme := targetURI[7:]
+		slashIdx := strings.IndexByte(withoutScheme, '/')
+		var hostPort string
+		if slashIdx >= 0 {
+			hostPort = withoutScheme[:slashIdx]
+			relPath = withoutScheme[slashIdx:]
+		} else {
+			hostPort = withoutScheme
+			relPath = "/"
+		}
+		if h, p, err := net.SplitHostPort(hostPort); err == nil {
+			host = h
+			portStr = p
+		} else if hostPort != "" {
+			host = hostPort
+		}
+	}
+	if host == "" {
+		return
+	}
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		host = h
+		portStr = p
+	}
+
+	s.noteClientConnected()
+	defer s.noteClientDisconnected()
+
+	d := s.getDialer()
+	dialCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+	defer cancel()
+
+	up, err := d.DialContext(dialCtx, "tcp", net.JoinHostPort(host, portStr))
+	if err != nil {
+		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
+		return
+	}
+	if !s.trackCloser(up) {
+		return
+	}
+	defer func() {
+		s.untrackCloser(up)
+		_ = up.Close()
+	}()
+
+	var rebuilt strings.Builder
+	rebuilt.WriteString(parts[0] + " " + relPath + " " + protoVer + "\r\n")
+	for _, line := range lines[1:] {
+		if line == "" {
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(line), "proxy-connection:") {
+			continue
+		}
+		rebuilt.WriteString(line + "\r\n")
+	}
+	rebuilt.WriteString("\r\n")
+
+	if _, err := up.Write([]byte(rebuilt.String())); err != nil {
+		return
+	}
+	if len(restPayload) > 0 {
+		if _, err := up.Write(restPayload); err != nil {
+			return
+		}
+	}
+
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(up, c)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(c, up)
+		done <- struct{}{}
+	}()
+	select {
+	case <-done:
+	case <-s.ctx.Done():
 	}
 }
 

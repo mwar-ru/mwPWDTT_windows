@@ -17,6 +17,10 @@ func DetectPhysicalIfIndex() uint32 {
 	return 0
 }
 
+func DetectPhysicalIPv4() string {
+	return ""
+}
+
 func dialDirectPhysical(ctx context.Context, network, address string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, network, address)

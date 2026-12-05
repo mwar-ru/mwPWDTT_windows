@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   IconSettings2,
   IconRocket,
@@ -12,6 +13,7 @@ import {
   IconMoon,
   IconDeviceDesktop,
   IconBolt,
+  IconShield,
   IconFolder,
   IconExternalLink,
   IconPlayerPlay,
@@ -19,17 +21,26 @@ import {
   IconTrophy,
   IconChevronLeft,
   IconChevronRight,
+  IconPlus,
+  IconTrash,
+  IconPencil,
 } from '@tabler/icons-react';
 import appIcon from '../assets/app-icon.png';
 import { settingsStore } from '../lib/store';
 import type {
   AppSettings,
+  ByeDPIInfo,
+  ByeDPIStrategyPreset,
   ZapretInfo,
   ZapretStrategySummary,
   ZapretStrategyTestReport,
   ZapretTestProgress,
 } from '../lib/types';
-import { formatZapretStrategyLabel, sortZapretStrategies } from '../lib/types';
+import {
+  formatByeDPIStrategyLabel,
+  formatZapretStrategyLabel,
+  sortZapretStrategies,
+} from '../lib/types';
 import { CheckUpdate, GetVersion } from '../../wailsjs/go/backend/App';
 import { EventsOn, BrowserOpenURL } from '../../wailsjs/runtime/runtime';
 import { toastStore } from '../lib/stores/toastStore';
@@ -47,6 +58,43 @@ import { getUpdatePauseState, setPauseNextUpdate } from '../lib/utils/updateSkip
 import './ForkSettings.css';
 
 const ZAPRET_RELEASES_URL = 'https://github.com/Flowseal/zapret-discord-youtube/releases';
+const BYEDPI_RELEASES_URL = 'https://github.com/hufrea/byedpi/releases';
+
+type SettingsTab = 'general' | 'zapret' | 'byedpi';
+
+const FALLBACK_SNI_PRESETS = [
+  'www.google.com',
+  'ya.ru',
+  'vk.com',
+  'gosuslugi.ru',
+  'sberbank.ru',
+  'ozon.ru',
+  'rutube.ru',
+  'mail.ru',
+  'cloudflare.com',
+  '???.google.com',
+];
+
+const FALLBACK_BYEDPI_PRESETS: ByeDPIStrategyPreset[] = [
+  {
+    id: 'win_default',
+    name: 'Win Default (byedpi.bat) · Split + Disorder + TLSRec',
+    args: '--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s',
+    usesSni: false,
+  },
+  {
+    id: 'bbdpi_01',
+    name: 'BBDPI #01 · Fake -200 + Split/Disorder Auto',
+    args: '-s3:5:2+sm -f-200 -Qr -a1 -At,r,s -d1 -s4+sm -s8+sm -d10:3:4+sm -a1 -At,r,s -o2 -f-30 -At,r,s -Mh -r6+s -s2:7:2+sm -s16:6:3+sm -f-250 -a1 -At,r,s -s3+sm -s6+sm -s7+sm -q30+sm -a1',
+    usesSni: false,
+  },
+  {
+    id: 'bbdpi_05',
+    name: 'BBDPI #05 · Fake SNI ({sni}) + Fake -204 Auto',
+    args: '-n {sni} -Qr -s1+sm -f-204 -a1 -At,r,s -d1 -s3+s -s5+s -a1 -At,r,s -o2 -f-43 -a1 -At,r,s -r6 -Mh -s1+s -s3+sm -a1',
+    usesSni: true,
+  },
+];
 
 type WailsAppExt = {
   GetStartMinimized?: () => Promise<boolean>;
@@ -64,6 +112,21 @@ type WailsAppExt = {
   StopZapretTests?: () => Promise<void>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
   PickZapretDirDialog?: () => Promise<string>;
+  // ByeDPI bindings
+  GetByeDPIInfo?: () => Promise<ByeDPIInfo>;
+  CheckByeDPIUpdate?: () => Promise<ByeDPIInfo>;
+  UpdateByeDPI?: () => Promise<ByeDPIInfo>;
+  InstallByeDPIVersion?: (targetVersion: string) => Promise<ByeDPIInfo>;
+  OpenByeDPIReleasesPage?: () => Promise<void>;
+  SetByeDPIConfig?: (customDir: string, strategy: string, sni: string, systemProxy: boolean) => Promise<ByeDPIInfo>;
+  SaveByeDPICustomStrategy?: (id: string, name: string, args: string) => Promise<ByeDPIInfo>;
+  DeleteByeDPICustomStrategy?: (id: string) => Promise<ByeDPIInfo>;
+  PickByeDPIDirDialog?: () => Promise<string>;
+  GetByeDPITestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
+  GetByeDPITestReports?: () => Promise<Record<string, ZapretStrategyTestReport>>;
+  TestByeDPIStrategy?: (strategyId: string) => Promise<ZapretStrategyTestReport>;
+  TestAllByeDPIStrategies?: () => Promise<ZapretStrategyTestReport[]>;
+  StopByeDPITests?: () => Promise<void>;
 };
 
 function getAppExt(): WailsAppExt | undefined {
@@ -94,21 +157,57 @@ function tokenBadgeStyle(status?: string): { color: string; bg: string; border: 
 }
 
 export default function ForkSettings() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = ((): SettingsTab => {
+    const q = searchParams.get('tab');
+    if (q === 'zapret' || q === 'byedpi' || q === 'general') return q;
+    return 'general';
+  })();
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+
+  useEffect(() => {
+    const q = searchParams.get('tab');
+    if (q === 'zapret' || q === 'byedpi' || q === 'general') {
+      setActiveTab(q);
+    }
+  }, [searchParams]);
+
+  const handleSwitchTab = (tab: SettingsTab) => {
+    setActiveTab(tab);
+    setSearchParams({ tab }, { replace: true });
+  };
+
   const [settings, setSettings] = useState<AppSettings>(() => settingsStore.get());
   const [version, setVersion] = useState('...');
   const [theme, setTheme] = useState<Theme>(() => themeStore.get());
   const [updatePause, setUpdatePause] = useState(() => getUpdatePauseState());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [copiedMihomo, setCopiedMihomo] = useState(false);
+
+  // Zapret state
   const [zapretInfo, setZapretInfo] = useState<ZapretInfo | null>(null);
   const [checkingZapretVer, setCheckingZapretVer] = useState(false);
   const [updatingZapret, setUpdatingZapret] = useState(false);
-
   const [testSummaries, setTestSummaries] = useState<Record<string, ZapretStrategySummary>>({});
   const [testReports, setTestReports] = useState<Record<string, ZapretStrategyTestReport>>({});
   const [testingZapret, setTestingZapret] = useState(false);
   const [testProgress, setTestProgress] = useState<ZapretTestProgress | null>(null);
   const [activeReport, setActiveReport] = useState<ZapretStrategyTestReport | null>(null);
+
+  // ByeDPI state
+  const [byedpiInfo, setByeDPIInfo] = useState<ByeDPIInfo | null>(null);
+  const [checkingByeDPIVer, setCheckingByeDPIVer] = useState(false);
+  const [updatingByeDPI, setUpdatingByeDPI] = useState(false);
+  const [sniInput, setSniInput] = useState<string>(() => settingsStore.get().byedpiSni || 'www.google.com');
+  const [customEditorOpen, setCustomEditorOpen] = useState(false);
+  const [editingCustomId, setEditingCustomId] = useState<string>('');
+  const [customNameInput, setCustomNameInput] = useState<string>('');
+  const [customArgsInput, setCustomArgsInput] = useState<string>('');
+  const [byedpiSummaries, setByeDPISummaries] = useState<Record<string, ZapretStrategySummary>>({});
+  const [byedpiReports, setByeDPIReports] = useState<Record<string, ZapretStrategyTestReport>>({});
+  const [testingByeDPI, setTestingByeDPI] = useState(false);
+  const [byedpiProgress, setByeDPIProgress] = useState<ZapretTestProgress | null>(null);
+  const [activeByeDPIReport, setActiveByeDPIReport] = useState<ZapretStrategyTestReport | null>(null);
 
   const proxyEnabled = !!settings.proxyMode;
   const proxyPort = settings.proxyPort || 10808;
@@ -151,6 +250,35 @@ export default function ForkSettings() {
     }
   }, []);
 
+  const refreshByeDPISummaries = useCallback(async () => {
+    try {
+      const ext = getAppExt();
+      if (ext?.GetByeDPITestSummaries) {
+        const map = await ext.GetByeDPITestSummaries();
+        if (map) {
+          setByeDPISummaries(map);
+          window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+        }
+      }
+      if (ext?.GetByeDPITestReports) {
+        const repMap = await ext.GetByeDPITestReports();
+        if (repMap && Object.keys(repMap).length > 0) {
+          setByeDPIReports(repMap);
+          setActiveByeDPIReport(prev => {
+            if (prev && repMap[prev.strategy]) return repMap[prev.strategy];
+            const cur = settingsStore.get().byedpiStrategy;
+            if (cur && repMap[cur]) return repMap[cur];
+            const sortedKeys = sortZapretStrategies(Object.keys(repMap));
+            const bestKey = sortedKeys.find(k => repMap[k]?.summary?.best) || sortedKeys[0];
+            return bestKey ? repMap[bestKey] : prev;
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshZapret = useCallback(async (checkRemote = true) => {
     try {
       const ext = getAppExt();
@@ -177,6 +305,33 @@ export default function ForkSettings() {
     }
   }, [refreshTestSummaries]);
 
+  const refreshByeDPI = useCallback(async (checkRemote = true) => {
+    try {
+      const ext = getAppExt();
+      if (ext?.GetByeDPIInfo) {
+        const localInfo = await ext.GetByeDPIInfo();
+        setByeDPIInfo(prev => ({
+          ...localInfo,
+          latestVersion: prev?.latestVersion || localInfo.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
+        }));
+        if (localInfo.sni) setSniInput(localInfo.sni);
+      }
+      void refreshByeDPISummaries();
+      if (checkRemote && ext?.CheckByeDPIUpdate) {
+        setCheckingByeDPIVer(true);
+        try {
+          const remoteInfo = await ext.CheckByeDPIUpdate();
+          setByeDPIInfo(remoteInfo);
+        } finally {
+          setCheckingByeDPIVer(false);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [refreshByeDPISummaries]);
+
   useEffect(() => {
     const unsubSettings = settingsStore.subscribe(s => setSettings(s));
     const unsubTheme = themeStore.subscribe(t => setTheme(t));
@@ -185,10 +340,12 @@ export default function ForkSettings() {
 
     GetVersion().then(setVersion).catch(() => {});
     void refreshZapret(true);
+    void refreshByeDPI(true);
 
-    let offProgress: (() => void) | undefined;
+    let offZapretProgress: (() => void) | undefined;
+    let offByeDPIProgress: (() => void) | undefined;
     try {
-      offProgress = EventsOn('zapret_test_progress', (prog: ZapretTestProgress) => {
+      offZapretProgress = EventsOn('zapret_test_progress', (prog: ZapretTestProgress) => {
         setTestProgress(prog);
         setTestingZapret(Boolean(prog?.running));
         if (prog?.lastReport) {
@@ -196,6 +353,16 @@ export default function ForkSettings() {
           setTestReports(prev => ({ ...prev, [rep.strategy]: rep }));
           setActiveReport(rep);
           void refreshTestSummaries();
+        }
+      });
+      offByeDPIProgress = EventsOn('byedpi_test_progress', (prog: ZapretTestProgress) => {
+        setByeDPIProgress(prog);
+        setTestingByeDPI(Boolean(prog?.running));
+        if (prog?.lastReport) {
+          const rep = prog.lastReport;
+          setByeDPIReports(prev => ({ ...prev, [rep.strategy]: rep }));
+          setActiveByeDPIReport(rep);
+          void refreshByeDPISummaries();
         }
       });
     } catch {
@@ -213,10 +380,15 @@ export default function ForkSettings() {
     return () => {
       unsubSettings();
       unsubTheme();
-      if (offProgress) offProgress();
+      if (offZapretProgress) offZapretProgress();
+      if (offByeDPIProgress) offByeDPIProgress();
       window.removeEventListener('mwpwdtt:update-pause-changed', onPauseChanged);
     };
-  }, [update, refreshZapret, refreshTestSummaries]);
+  }, [update, refreshZapret, refreshByeDPI, refreshTestSummaries, refreshByeDPISummaries]);
+
+  // ═══════════════════════════════════════════════════
+  // ZAPRET HANDLERS
+  // ═══════════════════════════════════════════════════
 
   const handleOpenZapretReleases = async () => {
     const url = zapretInfo?.releasesUrl || ZAPRET_RELEASES_URL;
@@ -445,6 +617,302 @@ export default function ForkSettings() {
     }
   };
 
+  // ═══════════════════════════════════════════════════
+  // BYEDPI HANDLERS
+  // ═══════════════════════════════════════════════════
+
+  const handleOpenByeDPIReleases = async () => {
+    const url = byedpiInfo?.releasesUrl || BYEDPI_RELEASES_URL;
+    try {
+      const ext = getAppExt();
+      if (ext?.OpenByeDPIReleasesPage) {
+        await ext.OpenByeDPIReleasesPage();
+        return;
+      }
+      BrowserOpenURL(url);
+    } catch {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const saveByeDPIConfig = async (
+    nextDir: string,
+    nextStrategy: string,
+    nextSni: string,
+    nextSysProxy: boolean,
+  ) => {
+    update('byedpiDir', nextDir);
+    update('byedpiStrategy', nextStrategy);
+    update('byedpiSni', nextSni);
+    update('byedpiSystemProxy', nextSysProxy);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetByeDPIConfig) {
+        const info = await ext.SetByeDPIConfig(nextDir, nextStrategy, nextSni, nextSysProxy);
+        setByeDPIInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
+      }
+      window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+    } catch {
+      // ignore outside Wails
+    }
+  };
+
+  const handlePickByeDPIDir = async () => {
+    try {
+      const ext = getAppExt();
+      if (!ext?.PickByeDPIDirDialog) {
+        toastStore.show('Доступно только в Windows-сборке', 3000);
+        return;
+      }
+      const picked = await ext.PickByeDPIDirDialog();
+      if (!picked) return;
+      await saveByeDPIConfig(
+        picked,
+        settings.byedpiStrategy || byedpiInfo?.selected || 'win_default',
+        settings.byedpiSni || byedpiInfo?.sni || 'www.google.com',
+        settings.byedpiSystemProxy !== false,
+      );
+      void refreshByeDPI(true);
+      toastStore.show(`Папка ByeDPI выбрана: ${picked}`, 3000);
+    } catch (e) {
+      toastStore.show(`Ошибка выбора папки ByeDPI: ${String(e)}`, 4000);
+    }
+  };
+
+  const handleResetByeDPIDir = async () => {
+    await saveByeDPIConfig(
+      '',
+      settings.byedpiStrategy || byedpiInfo?.selected || 'win_default',
+      settings.byedpiSni || byedpiInfo?.sni || 'www.google.com',
+      settings.byedpiSystemProxy !== false,
+    );
+    void refreshByeDPI(true);
+    toastStore.show('Используется папка ByeDPI по умолчанию (byedpi рядом с .exe)', 3000);
+  };
+
+  const handleCheckByeDPIVersion = async () => {
+    if (checkingByeDPIVer || updatingByeDPI) return;
+    const ext = getAppExt();
+    if (!ext?.CheckByeDPIUpdate) {
+      toastStore.show('Доступно только в Windows-сборке', 3000);
+      return;
+    }
+    setCheckingByeDPIVer(true);
+    try {
+      const info = await ext.CheckByeDPIUpdate();
+      setByeDPIInfo(info);
+      if (info.updateError) {
+        toastStore.show(`Ошибка проверки ByeDPI: ${info.updateError}`, 3500);
+      } else if (!info.found) {
+        toastStore.show(`ciadpi.exe не установлен — доступна версия v${info.latestVersion || '0.17.3'}`, 3500);
+      } else if (info.updateAvailable && info.latestVersion) {
+        toastStore.show(`Доступна новая версия ByeDPI: v${info.latestVersion}`, 3000);
+      } else {
+        toastStore.show(`Установлена актуальная версия ByeDPI (v${info.installedVersion || info.latestVersion})`, 3000);
+      }
+    } finally {
+      setCheckingByeDPIVer(false);
+    }
+  };
+
+  const handleInstallOrUpdateByeDPI = async (targetVersion = '') => {
+    if (updatingByeDPI) return;
+    const ext = getAppExt();
+    if (!ext?.InstallByeDPIVersion && !ext?.UpdateByeDPI) {
+      toastStore.show('Установка ByeDPI доступна в Windows-сборке', 3000);
+      return;
+    }
+    setUpdatingByeDPI(true);
+    toastStore.show('Скачивание и распаковка ciadpi.exe с GitHub...', 3500);
+    try {
+      const updated = targetVersion && ext.InstallByeDPIVersion
+        ? await ext.InstallByeDPIVersion(targetVersion)
+        : await ext.UpdateByeDPI!();
+      setByeDPIInfo(updated);
+      window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+      toastStore.show(
+        `ByeDPI (ciadpi.exe v${updated.installedVersion || targetVersion || '0.17.3'}) успешно установлен!`,
+        3500,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка установки ByeDPI: ${msg}`, 4500);
+    } finally {
+      setUpdatingByeDPI(false);
+    }
+  };
+
+  const handleSelectByeDPIStrategy = async (stratId: string) => {
+    await saveByeDPIConfig(
+      settings.byedpiDir || '',
+      stratId,
+      settings.byedpiSni || byedpiInfo?.sni || 'www.google.com',
+      settings.byedpiSystemProxy !== false,
+    );
+    const list = byedpiInfo?.strategies || FALLBACK_BYEDPI_PRESETS;
+    const found = list.find(s => s.id === stratId);
+    toastStore.show(`Стратегия ByeDPI: ${found?.name || stratId}`, 2500);
+  };
+
+  const handleApplyByeDPISni = async (nextSni: string) => {
+    const clean = nextSni.trim() || 'www.google.com';
+    setSniInput(clean);
+    await saveByeDPIConfig(
+      settings.byedpiDir || '',
+      settings.byedpiStrategy || byedpiInfo?.selected || 'win_default',
+      clean,
+      settings.byedpiSystemProxy !== false,
+    );
+    toastStore.show(`Fake SNI для ByeDPI установлен: ${clean}`, 2500);
+  };
+
+  const handleOpenNewCustomStrategy = (cloneCurrent = false) => {
+    const list = byedpiInfo?.strategies || FALLBACK_BYEDPI_PRESETS;
+    const curId = settings.byedpiStrategy || byedpiInfo?.selected || 'win_default';
+    const cur = list.find(s => s.id === curId) || list[0];
+    setEditingCustomId('');
+    setCustomNameInput(cloneCurrent ? `Своя · ${(cur?.name || '').split('·')[0].trim()}` : 'Моя стратегия ByeDPI');
+    setCustomArgsInput(
+      cloneCurrent
+        ? cur?.args || '-n {sni} -Qr -d1 -f-1 -r1+s -a1'
+        : '-n {sni} -Qr -d1 -f-1 -r1+s -a1',
+    );
+    setCustomEditorOpen(true);
+  };
+
+  const handleEditCurrentCustomStrategy = () => {
+    const list = byedpiInfo?.strategies || FALLBACK_BYEDPI_PRESETS;
+    const curId = settings.byedpiStrategy || byedpiInfo?.selected || 'win_default';
+    const cur = list.find(s => s.id === curId);
+    if (!cur || !cur.custom) return;
+    setEditingCustomId(cur.id);
+    setCustomNameInput(cur.name);
+    setCustomArgsInput(cur.args);
+    setCustomEditorOpen(true);
+  };
+
+  const handleSaveCustomStrategy = async () => {
+    const args = customArgsInput.trim();
+    const name = customNameInput.trim() || 'Своя стратегия';
+    if (!args) {
+      toastStore.show('Введите аргументы стратегии (например: -n {sni} -Qr -d1 -f-1 -a1)', 3000);
+      return;
+    }
+    const ext = getAppExt();
+    if (!ext?.SaveByeDPICustomStrategy) {
+      toastStore.show('Сохранение стратегий доступно в Windows-сборке', 3000);
+      return;
+    }
+    try {
+      const updated = await ext.SaveByeDPICustomStrategy(editingCustomId, name, args);
+      setByeDPIInfo(updated);
+      if (updated.selected) {
+        update('byedpiStrategy', updated.selected);
+      }
+      setCustomEditorOpen(false);
+      window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+      toastStore.show(`Стратегия «${name}» сохранена в config.json`, 3000);
+    } catch (e) {
+      toastStore.show(`Ошибка сохранения стратегии: ${String(e)}`, 4000);
+    }
+  };
+
+  const handleDeleteCurrentCustomStrategy = async () => {
+    const curId = settings.byedpiStrategy || byedpiInfo?.selected || '';
+    const ext = getAppExt();
+    if (!curId || !ext?.DeleteByeDPICustomStrategy) return;
+    try {
+      const updated = await ext.DeleteByeDPICustomStrategy(curId);
+      setByeDPIInfo(updated);
+      update('byedpiStrategy', updated.selected || 'win_default');
+      setCustomEditorOpen(false);
+      window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+      toastStore.show('Пользовательская стратегия удалена', 2500);
+    } catch (e) {
+      toastStore.show(`Ошибка удаления стратегии: ${String(e)}`, 3500);
+    }
+  };
+
+  const handleTestCurrentByeDPI = async () => {
+    if (testingByeDPI || updatingByeDPI) return;
+    const ext = getAppExt();
+    if (!ext?.TestByeDPIStrategy) {
+      toastStore.show('Тестирование стратегий ByeDPI доступно в Windows-сборке', 3000);
+      return;
+    }
+    const stratId = settings.byedpiStrategy || byedpiInfo?.selected || 'win_default';
+    setTestingByeDPI(true);
+    try {
+      const rep = await ext.TestByeDPIStrategy(stratId);
+      setByeDPIReports(prev => ({ ...prev, [rep.strategy]: rep }));
+      setActiveByeDPIReport(rep);
+      await refreshByeDPISummaries();
+      toastStore.show(
+        `Тест ByeDPI (${stratId}): успешно ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ср. пинг ${rep.summary.avgPingMs} мс`,
+        4000,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка теста ByeDPI: ${msg}`, 4000);
+    } finally {
+      setTestingByeDPI(false);
+    }
+  };
+
+  const handleTestAllByeDPI = async () => {
+    if (testingByeDPI || updatingByeDPI) return;
+    const ext = getAppExt();
+    if (!ext?.TestAllByeDPIStrategies) {
+      toastStore.show('Тестирование стратегий ByeDPI доступно в Windows-сборке', 3000);
+      return;
+    }
+    setTestingByeDPI(true);
+    toastStore.show('Запущено тестирование всех стратегий ByeDPI...', 3500);
+    try {
+      const reps = await ext.TestAllByeDPIStrategies();
+      if (reps && reps.length > 0) {
+        setByeDPIReports(prev => {
+          const next = { ...prev };
+          for (const r of reps) next[r.strategy] = r;
+          return next;
+        });
+      }
+      await refreshByeDPISummaries();
+      if (reps && reps.length > 0) {
+        const best = reps.find(r => r.summary.best) || reps[0];
+        setActiveByeDPIReport(best);
+        const bestName =
+          (byedpiInfo?.strategies || []).find(s => s.id === best.strategy)?.name || best.strategy;
+        toastStore.show(
+          `Тестирование ByeDPI завершено. Лучшая: ${bestName} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс)`,
+          4500,
+        );
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toastStore.show(`Ошибка тестирования ByeDPI: ${msg}`, 4000);
+    } finally {
+      setTestingByeDPI(false);
+    }
+  };
+
+  const handleStopByeDPITests = async () => {
+    try {
+      await getAppExt()?.StopByeDPITests?.();
+      toastStore.show('Остановка теста ByeDPI...', 2500);
+    } catch {
+      // ignore
+    }
+  };
+
+  // ═══════════════════════════════════════════════════
+  // GENERAL & MIHOMO HANDLERS
+  // ═══════════════════════════════════════════════════
+
   const handleToggleStartMinimized = async () => {
     const next = !settings.startMinimized;
     update('startMinimized', next);
@@ -566,6 +1034,10 @@ export default function ForkSettings() {
     }
   };
 
+  // ═══════════════════════════════════════════════════
+  // ZAPRET DERIVED STATE
+  // ═══════════════════════════════════════════════════
+
   const strategiesList = sortZapretStrategies(
     zapretInfo?.strategies && zapretInfo.strategies.length > 0
       ? zapretInfo.strategies
@@ -612,6 +1084,68 @@ export default function ForkSettings() {
     }
   };
 
+  // ═══════════════════════════════════════════════════
+  // BYEDPI DERIVED STATE
+  // ═══════════════════════════════════════════════════
+
+  const byedpiStrategiesList =
+    byedpiInfo?.strategies && byedpiInfo.strategies.length > 0
+      ? byedpiInfo.strategies
+      : FALLBACK_BYEDPI_PRESETS;
+  const currentByeDPIId =
+    settings.byedpiStrategy || byedpiInfo?.selected || 'win_default';
+  const currentByeDPIPreset =
+    byedpiStrategiesList.find(s => s.id === currentByeDPIId) || byedpiStrategiesList[0];
+  const currentByeDPISni = settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
+  const byedpiSniPresets =
+    byedpiInfo?.sniPresets && byedpiInfo.sniPresets.length > 0
+      ? byedpiInfo.sniPresets
+      : FALLBACK_SNI_PRESETS;
+  const byedpiSystemProxy = settings.byedpiSystemProxy !== false;
+
+  const byedpiInstalled = byedpiInfo?.installedVersion || '';
+  const byedpiRecommended = byedpiInfo?.recommendedVersion || '0.17.3';
+  const byedpiLatest = byedpiInfo?.latestVersion || '';
+  const canUpdateByeDPI =
+    Boolean(byedpiLatest) &&
+    (!byedpiInfo?.found ||
+      Boolean(byedpiInfo?.updateAvailable) ||
+      !byedpiInstalled ||
+      byedpiInstalled.toLowerCase() !== byedpiLatest.toLowerCase());
+
+  const bestByeDPISummary = Object.values(byedpiSummaries).find(s => s.best);
+  const currentByeDPISummary = byedpiSummaries[currentByeDPIId];
+
+  const byedpiNameById = (id: string) =>
+    byedpiStrategiesList.find(s => s.id === id)?.name || id;
+
+  const sortedByeDPISummaryIds = sortZapretStrategies(
+    Array.from(
+      new Set([
+        ...byedpiStrategiesList.map(s => s.id),
+        ...Object.keys(byedpiSummaries),
+      ]),
+    ).filter(id => (byedpiSummaries[id]?.totalChecks ?? 0) > 0),
+  );
+
+  const availableByeDPIReportIds = sortZapretStrategies(
+    Object.keys(byedpiReports).filter(k => (byedpiReports[k]?.targets?.length ?? 0) > 0),
+  );
+  const currentByeDPIReportIndex = activeByeDPIReport
+    ? availableByeDPIReportIds.indexOf(activeByeDPIReport.strategy)
+    : -1;
+
+  const handleStepByeDPIReport = (delta: number) => {
+    if (availableByeDPIReportIds.length <= 1) return;
+    const baseIdx = currentByeDPIReportIndex >= 0 ? currentByeDPIReportIndex : 0;
+    const nextIdx =
+      (baseIdx + delta + availableByeDPIReportIds.length) % availableByeDPIReportIds.length;
+    const nextKey = availableByeDPIReportIds[nextIdx];
+    if (nextKey && byedpiReports[nextKey]) {
+      setActiveByeDPIReport(byedpiReports[nextKey]);
+    }
+  };
+
   return (
     <div className="fs-page">
       <div className="fs-header">
@@ -624,72 +1158,332 @@ export default function ForkSettings() {
           </div>
           <div>
             <h2 className="fs-title">Настройки mwPWDTT</h2>
-            <span className="fs-subtitle">Оформление, внешний Zapret 2.0, тест стратегий, трей, mihomo и обновления</span>
+            <span className="fs-subtitle">
+              Общие параметры, Mihomo SOCKS5, Zapret 2.0 (winws2) и ByeDPI (ciadpi)
+            </span>
           </div>
         </div>
         <span className="fs-ver-pill">v{version}</span>
       </div>
 
-      {/* Внешний Zapret (Discord / YouTube) */}
-      <div className="fs-card">
-        <div className="fs-card-head" style={{ justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <IconBolt size={16} />
-            <span>Внешний Zapret (flowseal/zapret-discord-youtube)</span>
-          </div>
-          <button
-            type="button"
-            className="fs-btn"
-            style={{ padding: '4px 10px', fontSize: 11.5 }}
-            onClick={() => void handleOpenZapretReleases()}
-            title="Открыть страницу релизов Flowseal/zapret-discord-youtube на GitHub"
-          >
-            <IconExternalLink size={13} />
-            Релизы на GitHub
-          </button>
-        </div>
+      {/* Верхняя панель вкладок */}
+      <div className="fs-tabs" role="tablist" aria-label="Разделы настроек форка">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'general'}
+          className={`fs-tab${activeTab === 'general' ? ' fs-tab--active' : ''}`}
+          onClick={() => handleSwitchTab('general')}
+        >
+          <IconSettings2 size={15} />
+          <span>Общие и Mihomo</span>
+        </button>
 
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">
-              Папка Zapret
-              <span className="fs-badge">
-                {zapretInfo?.found
-                  ? `найден ${zapretInfo.winwsPath?.toLowerCase().endsWith('winws2.exe') ? 'winws2.exe' : 'winws.exe'} · стратегий: ${zapretInfo.strategies.length}`
-                  : 'ожидание папки'}
-              </span>
-            </span>
-            <span className="fs-row-desc">
-              Полная поддержка Zapret v2.0.0 (winws2.exe + lua) и v1.x (winws.exe). По умолчанию ищется в папке с самой программой (или в подпапке zapret) и запускается скрыто без окон консоли.
-            </span>
-          </div>
-        </div>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'zapret'}
+          className={`fs-tab${activeTab === 'zapret' ? ' fs-tab--active' : ''}`}
+          onClick={() => handleSwitchTab('zapret')}
+        >
+          <span className={`fs-tab-dot${zapretInfo?.found ? ' fs-tab-dot--ok' : ' fs-tab-dot--warn'}`} />
+          <IconBolt size={15} />
+          <span>Zapret (winws2)</span>
+        </button>
 
-        <div className="fs-proxy-box">
-          <div className="fs-proxy-addr" style={{ flex: 1, minWidth: 200 }}>
-            <IconFolder size={15} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {settings.zapretDir || zapretInfo?.resolvedDir || 'По умолчанию (папка программы)'}
-            </span>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'byedpi'}
+          className={`fs-tab${activeTab === 'byedpi' ? ' fs-tab--active' : ''}`}
+          onClick={() => handleSwitchTab('byedpi')}
+        >
+          <span className={`fs-tab-dot${byedpiInfo?.found ? ' fs-tab-dot--ok' : ' fs-tab-dot--warn'}`} />
+          <IconShield size={15} />
+          <span>ByeDPI (ciadpi)</span>
+        </button>
+      </div>
+
+      {/* ═══════════════════════════════════════════════════ */}
+      {/* ВКЛАДКА 1: ОБЩИЕ И MIHOMO                          */}
+      {/* ═══════════════════════════════════════════════════ */}
+      {activeTab === 'general' && (
+        <>
+          {/* Оформление */}
+          <div className="fs-card">
+            <div className="fs-card-head">
+              <IconPalette size={16} />
+              <span>Оформление</span>
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">Тема интерфейса</span>
+                <span className="fs-row-desc">
+                  {theme === 'auto'
+                    ? `Автоматически подстраивается под тему Windows (сейчас: ${themeStore.getResolved() === 'dark' ? 'тёмная' : 'светлая'}).`
+                    : 'Выберите светлую, тёмную тему или режим «Авто» по настройкам системы.'}
+                </span>
+              </div>
+              <div className="fs-theme-seg" role="group" aria-label="Выбор темы интерфейса">
+                <button
+                  type="button"
+                  className={`fs-theme-btn${theme === 'light' ? ' fs-theme-btn--active' : ''}`}
+                  onClick={() => themeStore.set('light')}
+                >
+                  <IconSun size={14} />
+                  Светлая
+                </button>
+                <button
+                  type="button"
+                  className={`fs-theme-btn${theme === 'dark' ? ' fs-theme-btn--active' : ''}`}
+                  onClick={() => themeStore.set('dark')}
+                >
+                  <IconMoon size={14} />
+                  Тёмная
+                </button>
+                <button
+                  type="button"
+                  className={`fs-theme-btn${theme === 'auto' ? ' fs-theme-btn--active' : ''}`}
+                  onClick={() => themeStore.set('auto')}
+                >
+                  <IconDeviceDesktop size={14} />
+                  Авто
+                </button>
+              </div>
+            </div>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="fs-btn" onClick={() => void handlePickZapretDir()}>
-              <IconFolder size={14} />
-              Выбрать папку...
-            </button>
-            {settings.zapretDir && (
-              <button type="button" className="fs-btn" onClick={() => void handleResetZapretDir()}>
-                Авто (рядом с .exe)
+
+          {/* Запуск и трей */}
+          <div className="fs-card">
+            <div className="fs-card-head">
+              <IconRocket size={16} />
+              <span>Запуск и системный трей</span>
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">Автоподключение при запуске</span>
+                <span className="fs-row-desc">
+                  Сразу подключаться к последнему выбранному профилю (включая Zapret, ByeDPI или сервер WDTT) с текущим режимом.
+                </span>
+              </div>
+              <button
+                type="button"
+                className={`fs-toggle fs-toggle--${settings.autoConnect ? 'on' : 'off'}`}
+                aria-label={settings.autoConnect ? 'Отключить автоподключение' : 'Включить автоподключение'}
+                onClick={() => {
+                  const next = !settings.autoConnect;
+                  update('autoConnect', next);
+                  toastStore.show(
+                    next ? 'Автоподключение при запуске включено' : 'Автоподключение при запуске выключено',
+                    2500,
+                  );
+                }}
+              />
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">Запускать свёрнутым в трей</span>
+                <span className="fs-row-desc">
+                  Открывать программу сразу в системном трее без показа главного окна (размер окна при закрытии автоматически запоминается в config.json).
+                </span>
+              </div>
+              <button
+                type="button"
+                className={`fs-toggle fs-toggle--${settings.startMinimized ? 'on' : 'off'}`}
+                aria-label={settings.startMinimized ? 'Отключить запуск в трее' : 'Включить запуск в трее'}
+                onClick={() => void handleToggleStartMinimized()}
+              />
+            </div>
+          </div>
+
+          {/* Прокси для mihomo */}
+          <div className="fs-card">
+            <div className="fs-card-head">
+              <IconNetwork size={16} />
+              <span>Прокси для mihomo (SOCKS5)</span>
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">
+                  Режим SOCKS5-прокси
+                  <span className="fs-badge">TCP + UDP</span>
+                </span>
+                <span className="fs-row-desc">
+                  Чистый userspace-прокси без Wintun и системных маршрутов. Полностью совместим с серверами WDTT, Zapret и ByeDPI.
+                </span>
+              </div>
+              <button
+                type="button"
+                className={`fs-toggle fs-toggle--proxy fs-toggle--${proxyEnabled ? 'on' : 'off'}`}
+                aria-label={proxyEnabled ? 'Отключить режим SOCKS5-прокси' : 'Включить режим SOCKS5-прокси'}
+                onClick={handleToggleProxy}
+              />
+            </div>
+
+            <div className="fs-proxy-box">
+              <div className="fs-proxy-addr">
+                <span>socks5://127.0.0.1 :</span>
+                <input
+                  type="number"
+                  className="fs-port-input"
+                  min={1024}
+                  max={65535}
+                  value={proxyPort}
+                  onChange={e => {
+                    const v = parseInt(e.target.value, 10);
+                    if (!Number.isNaN(v) && v >= 1 && v <= 65535) {
+                      update('proxyPort', v);
+                      if (proxyEnabled && v >= 1024) {
+                        void syncProxyStandbyBackend(true, v);
+                      }
+                    }
+                  }}
+                />
+              </div>
+              <button type="button" className="fs-btn" onClick={() => void handleCopyMihomo()}>
+                {copiedMihomo ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                {copiedMihomo ? 'Скопировано!' : 'Копировать YAML для mihomo'}
               </button>
-            )}
-            <button type="button" className="fs-btn" onClick={() => void handleCheckZapretVersion()} disabled={checkingZapretVer || updatingZapret}>
-              <IconRefresh size={14} className={checkingZapretVer ? 'fs-spin' : undefined} />
-              {checkingZapretVer ? 'Проверка...' : 'Проверить'}
+            </div>
+          </div>
+
+          {/* Обновления и диагностика */}
+          <div className="fs-card">
+            <div className="fs-card-head">
+              <IconRefresh size={16} />
+              <span>Обновления и диагностика</span>
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">Проверить обновления</span>
+                <span className="fs-row-desc">
+                  Текущая версия: v{version}. Ручная проверка показывает доступный релиз даже при включённой паузе уведомлений.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="fs-btn"
+                disabled={checkingUpdate}
+                onClick={() => void handleCheckUpdate()}
+              >
+                <IconRefresh size={14} className={checkingUpdate ? 'fs-spin' : undefined} />
+                {checkingUpdate ? 'Проверка...' : 'Проверить сейчас'}
+              </button>
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">
+                  Приостановить обновления
+                  {isUpdatePaused && (
+                    <span className="fs-badge">
+                      {updatePause.skippedVersion ? `пропуск v${updatePause.skippedVersion}` : 'след. версия'}
+                    </span>
+                  )}
+                </span>
+                <span className="fs-row-desc">
+                  Пропустить следующее обновление — уведомление появится снова только при выходе ещё более новой версии.
+                </span>
+              </div>
+              <button
+                type="button"
+                className={`fs-toggle fs-toggle--${isUpdatePaused ? 'on' : 'off'}`}
+                aria-label={isUpdatePaused ? 'Возобновить уведомления об обновлениях' : 'Приостановить обновления'}
+                onClick={() => {
+                  const next = !isUpdatePaused;
+                  setPauseNextUpdate(next);
+                  setUpdatePause(getUpdatePauseState());
+                  toastStore.show(
+                    next
+                      ? 'Следующее обновление будет пропущено (напомним через одно)'
+                      : 'Уведомления об обновлениях включены',
+                    3500,
+                  );
+                }}
+              />
+            </div>
+
+            <div className="fs-row">
+              <div className="fs-row-text">
+                <span className="fs-row-label">Лог последнего автообновления</span>
+                <span className="fs-row-desc">Открыть файл %TEMP%\mwpwdtt-last-update.log в системном редакторе.</span>
+              </div>
+              <button type="button" className="fs-btn" onClick={() => void handleOpenUpdateLog()}>
+                <IconFileText size={14} />
+                Открыть лог
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ═══════════════════════════════════════════════════ */}
+      {/* ВКЛАДКА 2: ZAPRET (WINWS2)                         */}
+      {/* ═══════════════════════════════════════════════════ */}
+      {activeTab === 'zapret' && (
+        <div className="fs-card">
+          <div className="fs-card-head" style={{ justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <IconBolt size={16} />
+              <span>Внешний Zapret (flowseal/zapret-discord-youtube)</span>
+            </div>
+            <button
+              type="button"
+              className="fs-btn"
+              style={{ padding: '4px 10px', fontSize: 11.5 }}
+              onClick={() => void handleOpenZapretReleases()}
+              title="Открыть страницу релизов Flowseal/zapret-discord-youtube на GitHub"
+            >
+              <IconExternalLink size={13} />
+              Релизы на GitHub
             </button>
           </div>
-        </div>
 
-        {zapretInfo?.found && (
+          <div className="fs-row">
+            <div className="fs-row-text">
+              <span className="fs-row-label">
+                Папка Zapret
+                <span className="fs-badge">
+                  {zapretInfo?.found
+                    ? `найден ${zapretInfo.winwsPath?.toLowerCase().endsWith('winws2.exe') ? 'winws2.exe' : 'winws.exe'} · стратегий: ${zapretInfo.strategies.length}`
+                    : 'ожидание папки'}
+                </span>
+              </span>
+              <span className="fs-row-desc">
+                Полная поддержка Zapret v2.0.0 (winws2.exe + lua) и v1.x (winws.exe). По умолчанию ищется в папке с самой программой (или в подпапке zapret) и запускается скрыто без окон консоли.
+              </span>
+            </div>
+          </div>
+
+          <div className="fs-proxy-box">
+            <div className="fs-proxy-addr" style={{ flex: 1, minWidth: 200 }}>
+              <IconFolder size={15} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {settings.zapretDir || zapretInfo?.resolvedDir || 'По умолчанию (папка программы)'}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="fs-btn" onClick={() => void handlePickZapretDir()}>
+                <IconFolder size={14} />
+                Выбрать папку...
+              </button>
+              {settings.zapretDir && (
+                <button type="button" className="fs-btn" onClick={() => void handleResetZapretDir()}>
+                  Авто (рядом с .exe)
+                </button>
+              )}
+              <button type="button" className="fs-btn" onClick={() => void handleCheckZapretVersion()} disabled={checkingZapretVer || updatingZapret}>
+                <IconRefresh size={14} className={checkingZapretVer ? 'fs-spin' : undefined} />
+                {checkingZapretVer ? 'Проверка...' : 'Проверить'}
+              </button>
+            </div>
+          </div>
+
           <div
             className="fs-proxy-box"
             style={{
@@ -708,7 +1502,7 @@ export default function ForkSettings() {
               <div>
                 <div style={{ fontSize: 11, opacity: 0.72 }}>Текущая версия</div>
                 <div style={{ fontSize: 13, fontWeight: 700, fontFamily: 'monospace', marginTop: 2 }}>
-                  {zapretInstalled || 'неизвестна'}
+                  {zapretInstalled || (zapretInfo?.found ? 'неизвестна' : 'не установлена')}
                 </div>
               </div>
               <div>
@@ -791,557 +1585,1078 @@ export default function ForkSettings() {
               </div>
             </div>
           </div>
-        )}
 
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">
-              Стратегия (.bat)
-              {currentSummary && currentSummary.totalChecks > 0 && (
-                <span
-                  className="fs-badge"
-                  style={{
-                    color: currentSummary.successRate >= 80 ? '#10b981' : currentSummary.successRate >= 50 ? '#f59e0b' : '#ef4444',
-                    background:
-                      currentSummary.successRate >= 80
-                        ? 'rgba(16, 185, 129, 0.14)'
-                        : currentSummary.successRate >= 50
-                          ? 'rgba(245, 158, 11, 0.14)'
-                          : 'rgba(239, 68, 68, 0.14)',
-                    borderColor:
-                      currentSummary.successRate >= 80
-                        ? 'rgba(16, 185, 129, 0.35)'
-                        : currentSummary.successRate >= 50
-                          ? 'rgba(245, 158, 11, 0.35)'
-                          : 'rgba(239, 68, 68, 0.35)',
-                  }}
-                >
-                  ✓ {currentSummary.passedChecks}/{currentSummary.totalChecks} · {currentSummary.avgPingMs} мс
-                </span>
-              )}
-            </span>
-            <span className="fs-row-desc">
-              В списке отображается краткая сводка последнего теста (успешные проверки и средний пинг). При включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
-            </span>
-          </div>
-          <select
-            className="fs-port-input"
-            style={{ width: 280, fontFamily: 'inherit' }}
-            value={currentStrategy}
-            onChange={e => void handleSelectZapretStrategy(e.target.value)}
-          >
-            {strategiesList.map(st => (
-              <option key={st} value={st}>
-                {formatZapretStrategyLabel(st, testSummaries, false)}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Встроенное тестирование стратегий Zapret */}
-        <div
-          className="fs-proxy-box"
-          style={{
-            flexDirection: 'column',
-            alignItems: 'stretch',
-            gap: 10,
-          }}
-        >
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div>
-              <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span>Тестирование стратегий (HTTP / TLS 1.2 / TLS 1.3 / Ping)</span>
-                {bestSummary && (
+          <div className="fs-row">
+            <div className="fs-row-text">
+              <span className="fs-row-label">
+                Стратегия (.bat)
+                {currentSummary && currentSummary.totalChecks > 0 && (
                   <span
+                    className="fs-badge"
                     style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      fontSize: 11,
-                      fontWeight: 600,
-                      padding: '2px 7px',
-                      borderRadius: 6,
-                      color: '#10b981',
-                      background: 'rgba(16, 185, 129, 0.14)',
-                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                      color: currentSummary.successRate >= 80 ? '#10b981' : currentSummary.successRate >= 50 ? '#f59e0b' : '#ef4444',
+                      background:
+                        currentSummary.successRate >= 80
+                          ? 'rgba(16, 185, 129, 0.14)'
+                          : currentSummary.successRate >= 50
+                            ? 'rgba(245, 158, 11, 0.14)'
+                            : 'rgba(239, 68, 68, 0.14)',
+                      borderColor:
+                        currentSummary.successRate >= 80
+                          ? 'rgba(16, 185, 129, 0.35)'
+                          : currentSummary.successRate >= 50
+                            ? 'rgba(245, 158, 11, 0.35)'
+                            : 'rgba(239, 68, 68, 0.35)',
                     }}
                   >
-                    <IconTrophy size={12} />
-                    Лучшая: {bestSummary.strategy.replace(/\.bat$/i, '')} ({bestSummary.passedChecks}/{bestSummary.totalChecks} · {bestSummary.avgPingMs} мс)
+                    ✓ {currentSummary.passedChecks}/{currentSummary.totalChecks} · {currentSummary.avgPingMs} мс
                   </span>
                 )}
+              </span>
+              <span className="fs-row-desc">
+                Выбранная стратегия сохраняется в config.json. При включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
+              </span>
+            </div>
+            <select
+              className="fs-port-input"
+              style={{ width: 280, fontFamily: 'inherit' }}
+              value={currentStrategy}
+              onChange={e => void handleSelectZapretStrategy(e.target.value)}
+            >
+              {strategiesList.map(st => (
+                <option key={st} value={st}>
+                  {formatZapretStrategyLabel(st, testSummaries, false)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Встроенное тестирование стратегий Zapret */}
+          <div
+            className="fs-proxy-box"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>Тестирование стратегий Zapret (HTTP / TLS 1.2 / TLS 1.3 / Ping)</span>
+                  {bestSummary && (
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        padding: '2px 7px',
+                        borderRadius: 6,
+                        color: '#10b981',
+                        background: 'rgba(16, 185, 129, 0.14)',
+                        border: '1px solid rgba(16, 185, 129, 0.35)',
+                      }}
+                    >
+                      <IconTrophy size={12} />
+                      Лучшая: {bestSummary.strategy.replace(/\.bat$/i, '')} ({bestSummary.passedChecks}/{bestSummary.totalChecks} · {bestSummary.avgPingMs} мс)
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
+                  Проверяет доступность Discord, YouTube, Google, Cloudflare и DNS из utils\targets.txt прямо в приложении.
+                </div>
               </div>
-              <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                Проверяет доступность Discord, YouTube, Google, Cloudflare и DNS из utils\targets.txt прямо в приложении и сохраняет пинг/успешность в список выбора стратегий.
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {!testingZapret ? (
+                  <>
+                    <button
+                      type="button"
+                      className="fs-btn"
+                      onClick={() => void handleTestCurrentStrategy()}
+                      disabled={!zapretInfo?.found || updatingZapret}
+                    >
+                      <IconPlayerPlay size={14} />
+                      Тест текущей
+                    </button>
+                    <button
+                      type="button"
+                      className="fs-btn"
+                      onClick={() => void handleTestAllStrategies()}
+                      disabled={!zapretInfo?.found || updatingZapret}
+                      style={{
+                        background: 'rgba(59, 130, 246, 0.14)',
+                        borderColor: 'rgba(59, 130, 246, 0.45)',
+                      }}
+                    >
+                      <IconPlayerPlay size={14} />
+                      Протестировать все ({strategiesList.length})
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="fs-btn"
+                    onClick={() => void handleStopTests()}
+                    style={{
+                      background: 'rgba(239, 68, 68, 0.16)',
+                      color: '#ef4444',
+                      borderColor: 'rgba(239, 68, 68, 0.4)',
+                    }}
+                  >
+                    <IconPlayerStop size={14} />
+                    Остановить тест
+                  </button>
+                )}
               </div>
             </div>
 
+            {testingZapret && testProgress && (
+              <div
+                style={{
+                  fontSize: 12,
+                  fontFamily: 'monospace',
+                  padding: '7px 10px',
+                  borderRadius: 8,
+                  background: 'rgba(59, 130, 246, 0.12)',
+                  border: '1px solid rgba(59, 130, 246, 0.3)',
+                  color: '#3b82f6',
+                }}
+              >
+                [{testProgress.currentIndex}/{testProgress.totalStrategies}] {testProgress.phase}
+              </div>
+            )}
+
+            {sortedSummaryStrategies.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {sortedSummaryStrategies.map(st => {
+                  const sm = testSummaries[st];
+                  if (!sm || sm.totalChecks <= 0) return null;
+                  const isSelected = activeReport?.strategy === st || (!activeReport && st === currentStrategy);
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      className="fs-btn"
+                      style={{
+                        padding: '4px 8px',
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        borderColor: isSelected ? '#3b82f6' : undefined,
+                        background: isSelected ? 'rgba(59, 130, 246, 0.14)' : undefined,
+                      }}
+                      onClick={() => {
+                        if (testReports[st]) {
+                          setActiveReport(testReports[st]);
+                        }
+                        void handleSelectZapretStrategy(st);
+                      }}
+                      title={`Показать отчёт и выбрать стратегию ${st}`}
+                    >
+                      {sm.best ? '★ ' : ''}
+                      {st.replace(/\.bat$/i, '')}:{' '}
+                      <span style={{ color: sm.successRate >= 80 ? '#10b981' : sm.successRate >= 50 ? '#f59e0b' : '#ef4444' }}>
+                        {sm.passedChecks}/{sm.totalChecks}
+                      </span>{' '}
+                      · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {activeReport && activeReport.targets && activeReport.targets.length > 0 && (
+              <div
+                style={{
+                  borderRadius: 9,
+                  padding: '10px 12px',
+                  background: '#0f172a',
+                  color: '#e2e8f0',
+                  fontFamily: 'monospace',
+                  fontSize: 11.5,
+                  maxHeight: 270,
+                  overflowY: 'auto',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    paddingBottom: 6,
+                    marginBottom: 6,
+                    borderBottom: '1px solid rgba(148, 163, 184, 0.2)',
+                    color: '#94a3b8',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => handleStepReport(-1)}
+                      disabled={availableReportStrategies.length <= 1}
+                      title="Предыдущий отчёт теста"
+                      aria-label="Предыдущий отчёт теста"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 24,
+                        height: 22,
+                        borderRadius: 5,
+                        border: '1px solid rgba(148, 163, 184, 0.35)',
+                        background: 'rgba(30, 41, 59, 0.9)',
+                        color: availableReportStrategies.length > 1 ? '#f8fafc' : '#475569',
+                        cursor: availableReportStrategies.length > 1 ? 'pointer' : 'default',
+                        padding: 0,
+                      }}
+                    >
+                      <IconChevronLeft size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStepReport(1)}
+                      disabled={availableReportStrategies.length <= 1}
+                      title="Следующий отчёт теста"
+                      aria-label="Следующий отчёт теста"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 24,
+                        height: 22,
+                        borderRadius: 5,
+                        border: '1px solid rgba(148, 163, 184, 0.35)',
+                        background: 'rgba(30, 41, 59, 0.9)',
+                        color: availableReportStrategies.length > 1 ? '#f8fafc' : '#475569',
+                        cursor: availableReportStrategies.length > 1 ? 'pointer' : 'default',
+                        padding: 0,
+                      }}
+                    >
+                      <IconChevronRight size={14} />
+                    </button>
+                    {availableReportStrategies.length > 0 && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: '1px 6px',
+                          borderRadius: 4,
+                          background: 'rgba(59, 130, 246, 0.18)',
+                          color: '#93c5fd',
+                          border: '1px solid rgba(59, 130, 246, 0.35)',
+                        }}
+                      >
+                        {currentReportIndex >= 0 ? currentReportIndex + 1 : 1}/{availableReportStrategies.length}
+                      </span>
+                    )}
+                    <span style={{ fontWeight: 700, color: '#f8fafc' }}>
+                      Отчёт: {activeReport.strategy} (HTTP OK: {activeReport.summary.httpOk}, ERR: {activeReport.summary.httpErr}, UNSUP: {activeReport.summary.httpUnsup})
+                    </span>
+                  </div>
+                  <span style={{ color: '#38bdf8' }}>
+                    Успешно: {activeReport.summary.passedChecks}/{activeReport.summary.totalChecks} ({activeReport.summary.successRate}%) · Ср. пинг: {activeReport.summary.avgPingMs} мс
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {activeReport.targets.map(t => (
+                    <div
+                      key={t.name}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(150px, 1.3fr) minmax(230px, 2fr) 95px',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '2px 0',
+                      }}
+                    >
+                      <span style={{ color: '#f1f5f9', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {t.name}
+                      </span>
+
+                      {t.isUrl ? (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {[
+                            { label: 'HTTP', val: t.httpStatus },
+                            { label: 'TLS1.2', val: t.tls12 },
+                            { label: 'TLS1.3', val: t.tls13 },
+                          ].map(item => {
+                            const st = tokenBadgeStyle(item.val);
+                            return (
+                              <span
+                                key={item.label}
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: 4,
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  color: st.color,
+                                  background: st.bg,
+                                  border: `1px solid ${st.border}`,
+                                }}
+                              >
+                                {item.label}:{item.val || 'ERR'}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span style={{ color: '#64748b', fontSize: 11 }}>ICMP / TCP DNS probe</span>
+                      )}
+
+                      <span
+                        style={{
+                          textAlign: 'right',
+                          fontWeight: 700,
+                          color: t.pingMs >= 0 ? '#22d3ee' : '#f59e0b',
+                        }}
+                      >
+                        Ping: {t.pingText}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════ */}
+      {/* ВКЛАДКА 3: BYEDPI (CIADPI)                         */}
+      {/* ═══════════════════════════════════════════════════ */}
+      {activeTab === 'byedpi' && (
+        <div className="fs-card">
+          <div className="fs-card-head" style={{ justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <IconShield size={16} />
+              <span>ByeDPI (hufrea/byedpi · ciadpi.exe + пресеты ByeByeDPI)</span>
+            </div>
+            <button
+              type="button"
+              className="fs-btn"
+              style={{ padding: '4px 10px', fontSize: 11.5 }}
+              onClick={() => void handleOpenByeDPIReleases()}
+              title="Открыть страницу релизов hufrea/byedpi на GitHub"
+            >
+              <IconExternalLink size={13} />
+              Релизы на GitHub
+            </button>
+          </div>
+
+          <div className="fs-row">
+            <div className="fs-row-text">
+              <span className="fs-row-label">
+                Папка ByeDPI (ciadpi.exe)
+                <span className="fs-badge">
+                  {byedpiInfo?.found
+                    ? `ciadpi.exe найден · пресетов: ${byedpiStrategiesList.length}`
+                    : 'ciadpi.exe не установлен'}
+                </span>
+              </span>
+              <span className="fs-row-desc">
+                Альтернативный DPI-обход без драйвера WinDivert. Доступен на главном экране как встроенный сервер «ByeDPI», работает и с «Прокси mihomo» (127.0.0.1:{proxyPort}), и самостоятельно через системный прокси Windows.
+              </span>
+            </div>
+          </div>
+
+          <div className="fs-proxy-box">
+            <div className="fs-proxy-addr" style={{ flex: 1, minWidth: 200 }}>
+              <IconFolder size={15} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {settings.byedpiDir || byedpiInfo?.resolvedDir || 'По умолчанию (папка byedpi рядом с .exe)'}
+              </span>
+            </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {!testingZapret ? (
+              <button type="button" className="fs-btn" onClick={() => void handlePickByeDPIDir()}>
+                <IconFolder size={14} />
+                Выбрать папку...
+              </button>
+              {settings.byedpiDir && (
+                <button type="button" className="fs-btn" onClick={() => void handleResetByeDPIDir()}>
+                  Авто
+                </button>
+              )}
+              <button
+                type="button"
+                className="fs-btn"
+                onClick={() => void handleCheckByeDPIVersion()}
+                disabled={checkingByeDPIVer || updatingByeDPI}
+              >
+                <IconRefresh size={14} className={checkingByeDPIVer ? 'fs-spin' : undefined} />
+                {checkingByeDPIVer ? 'Проверка...' : 'Проверить'}
+              </button>
+            </div>
+          </div>
+
+          {/* Версия и установка ciadpi.exe в 1 клик */}
+          <div
+            className="fs-proxy-box"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                gap: 10,
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 11, opacity: 0.72 }}>Текущая версия</div>
+                <div style={{ fontSize: 13, fontWeight: 700, fontFamily: 'monospace', marginTop: 2 }}>
+                  {byedpiInfo?.found ? byedpiInstalled || 'установлена' : 'не установлена'}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, opacity: 0.72 }}>Рекомендуемая</div>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    fontFamily: 'monospace',
+                    marginTop: 2,
+                    color: '#10b981',
+                  }}
+                >
+                  {byedpiRecommended}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, opacity: 0.72 }}>Последняя (GitHub)</div>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    fontFamily: 'monospace',
+                    marginTop: 2,
+                    color: canUpdateByeDPI ? '#f59e0b' : '#10b981',
+                  }}
+                >
+                  {checkingByeDPIVer ? '...' : byedpiLatest || byedpiRecommended}
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                paddingTop: 8,
+                borderTop: '1px solid rgba(148, 163, 184, 0.2)',
+              }}
+            >
+              <span style={{ fontSize: 11, opacity: 0.78 }}>
+                {!byedpiInfo?.found
+                  ? 'Скачайте официальный ciadpi.exe (byedpi-17.3-x86_64-w64.zip) в один клик прямо с GitHub.'
+                  : canUpdateByeDPI
+                    ? `Доступна новая версия ByeDPI (${byedpiInstalled || 'текущая'} → ${byedpiLatest}).`
+                    : 'Установлена актуальная версия ciadpi.exe.'}
+              </span>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="fs-btn"
+                  disabled={updatingByeDPI}
+                  onClick={() => void handleInstallOrUpdateByeDPI(byedpiRecommended)}
+                  style={
+                    !byedpiInfo?.found || canUpdateByeDPI
+                      ? {
+                          background: '#10b981',
+                          color: '#ffffff',
+                          borderColor: '#10b981',
+                        }
+                      : undefined
+                  }
+                >
+                  <IconRefresh size={14} className={updatingByeDPI ? 'fs-spin' : undefined} />
+                  {updatingByeDPI
+                    ? 'Скачивание...'
+                    : !byedpiInfo?.found
+                      ? `Установить ByeDPI v${byedpiRecommended}`
+                      : canUpdateByeDPI
+                        ? `Обновить до v${byedpiLatest || byedpiRecommended}`
+                        : `Переустановить v${byedpiRecommended}`}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Системный прокси Windows в обычном режиме */}
+          <div className="fs-row">
+            <div className="fs-row-text">
+              <span className="fs-row-label">
+                Системный прокси Windows (когда mihomo выключен)
+                <span className="fs-badge">Авто-возврат</span>
+              </span>
+              <span className="fs-row-desc">
+                Когда «Прокси mihomo» выключен, подключение к серверу ByeDPI автоматически включает системный прокси Windows (127.0.0.1:{proxyPort}, SOCKS5 + HTTP CONNECT) для браузеров и приложений, а при отключении возвращает исходные настройки.
+              </span>
+            </div>
+            <button
+              type="button"
+              className={`fs-toggle fs-toggle--${byedpiSystemProxy ? 'on' : 'off'}`}
+              aria-label="Системный прокси Windows для ByeDPI"
+              onClick={() => {
+                const next = !byedpiSystemProxy;
+                void saveByeDPIConfig(
+                  settings.byedpiDir || '',
+                  currentByeDPIId,
+                  currentByeDPISni,
+                  next,
+                );
+                toastStore.show(
+                  next
+                    ? 'Системный прокси Windows для ByeDPI включён'
+                    : 'Системный прокси Windows для ByeDPI отключён (только порт 127.0.0.1:' + proxyPort + ')',
+                  2800,
+                );
+              }}
+            />
+          </div>
+
+          {/* Выбор и настройка Fake SNI ({sni}) */}
+          <div
+            className="fs-proxy-box"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span>Домен Fake SNI (-n {'{sni}'} / --fake-sni)</span>
+                  <span className="fs-badge" style={{ color: '#10b981', background: 'rgba(16, 185, 129, 0.14)', borderColor: 'rgba(16, 185, 129, 0.35)' }}>
+                    {currentByeDPISni}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
+                  Подставляется вместо <code>{'{sni}'}</code> во все стратегии с Fake-пакетами (помечены тегом <code>[SNI]</code>). Поддерживаются шаблоны генерации ciadpi: <code>?</code> — случ. буква, <code>#</code> — цифра, <code>*</code> — буква/цифра.
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  className="fs-text-input"
+                  style={{ width: 190 }}
+                  placeholder="www.google.com"
+                  value={sniInput}
+                  onChange={e => setSniInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') void handleApplyByeDPISni(sniInput);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="fs-btn"
+                  onClick={() => void handleApplyByeDPISni(sniInput)}
+                >
+                  Применить SNI
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {byedpiSniPresets.map(presetSni => (
+                <button
+                  key={presetSni}
+                  type="button"
+                  className={`fs-sni-pill${currentByeDPISni === presetSni ? ' fs-sni-pill--active' : ''}`}
+                  onClick={() => void handleApplyByeDPISni(presetSni)}
+                >
+                  {presetSni}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Выбор пресета стратегии и конструктор своих стратегий */}
+          <div
+            className="fs-proxy-box"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ flex: 1, minWidth: 220 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>Стратегия ByeDPI (пресеты ByeByeDPI и пользовательские)</span>
+                  {currentByeDPISummary && currentByeDPISummary.totalChecks > 0 && (
+                    <span
+                      className="fs-badge"
+                      style={{
+                        color: currentByeDPISummary.successRate >= 80 ? '#10b981' : currentByeDPISummary.successRate >= 50 ? '#f59e0b' : '#ef4444',
+                        background:
+                          currentByeDPISummary.successRate >= 80
+                            ? 'rgba(16, 185, 129, 0.14)'
+                            : currentByeDPISummary.successRate >= 50
+                              ? 'rgba(245, 158, 11, 0.14)'
+                              : 'rgba(239, 68, 68, 0.14)',
+                      }}
+                    >
+                      ✓ {currentByeDPISummary.passedChecks}/{currentByeDPISummary.totalChecks} · {currentByeDPISummary.avgPingMs} мс
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
+                  Включает 60 адаптированных под Windows стратегий из romanvht/ByeByeDPI (proxytest_strategies.list) и конструктор собственных стратегий с сохранением в config.json.
+                </div>
+              </div>
+
+              <select
+                className="fs-port-input"
+                style={{ width: 340, maxWidth: '100%', fontFamily: 'inherit' }}
+                value={currentByeDPIId}
+                onChange={e => void handleSelectByeDPIStrategy(e.target.value)}
+              >
+                {byedpiStrategiesList.map(st => (
+                  <option key={st.id} value={st.id}>
+                    {formatByeDPIStrategyLabel(st, byedpiSummaries)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div
+              style={{
+                fontSize: 11.5,
+                fontFamily: 'monospace',
+                padding: '7px 10px',
+                borderRadius: 8,
+                background: 'var(--bg-2)',
+                border: '1px solid var(--border)',
+                color: 'var(--text-2)',
+                wordBreak: 'break-all',
+              }}
+            >
+              <span style={{ opacity: 0.65 }}>Команда запуска: </span>
+              <code>
+                ciadpi.exe -i 127.0.0.1 -p 18089{' '}
+                {byedpiInfo?.effectiveArgs ||
+                  (currentByeDPIPreset?.args || '').replace(/\{sni\}/gi, currentByeDPISni)}
+              </code>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="fs-btn"
+                onClick={() => handleOpenNewCustomStrategy(false)}
+              >
+                <IconPlus size={14} />
+                Создать свою стратегию
+              </button>
+              <button
+                type="button"
+                className="fs-btn"
+                onClick={() => handleOpenNewCustomStrategy(true)}
+              >
+                <IconCopy size={14} />
+                Клонировать текущую в свою
+              </button>
+              {currentByeDPIPreset?.custom && (
                 <>
                   <button
                     type="button"
                     className="fs-btn"
-                    onClick={() => void handleTestCurrentStrategy()}
-                    disabled={!zapretInfo?.found || updatingZapret}
+                    onClick={handleEditCurrentCustomStrategy}
                   >
-                    <IconPlayerPlay size={14} />
-                    Тест текущей
+                    <IconPencil size={14} />
+                    Редактировать
                   </button>
                   <button
                     type="button"
                     className="fs-btn"
-                    onClick={() => void handleTestAllStrategies()}
-                    disabled={!zapretInfo?.found || updatingZapret}
-                    style={{
-                      background: 'rgba(59, 130, 246, 0.14)',
-                      borderColor: 'rgba(59, 130, 246, 0.45)',
-                    }}
+                    onClick={() => void handleDeleteCurrentCustomStrategy()}
+                    style={{ color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.35)' }}
                   >
-                    <IconPlayerPlay size={14} />
-                    Протестировать все ({strategiesList.length})
+                    <IconTrash size={14} />
+                    Удалить
                   </button>
                 </>
-              ) : (
-                <button
-                  type="button"
-                  className="fs-btn"
-                  onClick={() => void handleStopTests()}
-                  style={{
-                    background: 'rgba(239, 68, 68, 0.16)',
-                    color: '#ef4444',
-                    borderColor: 'rgba(239, 68, 68, 0.4)',
-                  }}
-                >
-                  <IconPlayerStop size={14} />
-                  Остановить тест
-                </button>
               )}
             </div>
-          </div>
 
-          {testingZapret && testProgress && (
-            <div
-              style={{
-                fontSize: 12,
-                fontFamily: 'monospace',
-                padding: '7px 10px',
-                borderRadius: 8,
-                background: 'rgba(59, 130, 246, 0.12)',
-                border: '1px solid rgba(59, 130, 246, 0.3)',
-                color: '#3b82f6',
-              }}
-            >
-              [{testProgress.currentIndex}/{testProgress.totalStrategies}] {testProgress.phase}
-            </div>
-          )}
-
-          {sortedSummaryStrategies.length > 0 && (
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {sortedSummaryStrategies.map(st => {
-                const sm = testSummaries[st];
-                if (!sm || sm.totalChecks <= 0) return null;
-                const isSelected = activeReport?.strategy === st || (!activeReport && st === currentStrategy);
-                return (
-                  <button
-                    key={st}
-                    type="button"
-                    className="fs-btn"
-                    style={{
-                      padding: '4px 8px',
-                      fontSize: 11,
-                      fontFamily: 'monospace',
-                      borderColor: isSelected ? '#3b82f6' : undefined,
-                      background: isSelected ? 'rgba(59, 130, 246, 0.14)' : undefined,
-                    }}
-                    onClick={() => {
-                      if (testReports[st]) {
-                        setActiveReport(testReports[st]);
-                      }
-                      void handleSelectZapretStrategy(st);
-                    }}
-                    title={`Показать отчёт и выбрать стратегию ${st}`}
-                  >
-                    {sm.best ? '★ ' : ''}
-                    {st.replace(/\.bat$/i, '')}:{' '}
-                    <span style={{ color: sm.successRate >= 80 ? '#10b981' : sm.successRate >= 50 ? '#f59e0b' : '#ef4444' }}>
-                      {sm.passedChecks}/{sm.totalChecks}
-                    </span>{' '}
-                    · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {activeReport && activeReport.targets && activeReport.targets.length > 0 && (
-            <div
-              style={{
-                borderRadius: 9,
-                padding: '10px 12px',
-                background: '#0f172a',
-                color: '#e2e8f0',
-                fontFamily: 'monospace',
-                fontSize: 11.5,
-                maxHeight: 270,
-                overflowY: 'auto',
-                border: '1px solid rgba(148, 163, 184, 0.25)',
-              }}
-            >
+            {customEditorOpen && (
               <div
                 style={{
                   display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
+                  flexDirection: 'column',
                   gap: 8,
-                  paddingBottom: 6,
-                  marginBottom: 6,
-                  borderBottom: '1px solid rgba(148, 163, 184, 0.2)',
-                  color: '#94a3b8',
+                  padding: '10px 12px',
+                  borderRadius: 9,
+                  background: 'var(--bg-2)',
+                  border: '1px solid var(--accent)',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>
+                  {editingCustomId ? 'Редактирование пользовательской стратегии' : 'Новая пользовательская стратегия ByeDPI'}
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    className="fs-text-input"
+                    style={{ width: 220, fontFamily: 'inherit' }}
+                    placeholder="Название стратегии"
+                    value={customNameInput}
+                    onChange={e => setCustomNameInput(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="fs-text-input"
+                    style={{ flex: 1, minWidth: 260 }}
+                    placeholder="-n {sni} -Qr -d1 -f-1 -r1+s -a1"
+                    value={customArgsInput}
+                    onChange={e => setCustomArgsInput(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span style={{ fontSize: 11, opacity: 0.7 }}>Быстрая вставка флагов:</span>
+                  {['-n {sni}', '-Qr', '-f-1', '-d1+s', '-s1+s', '-r1+s', '-o1', '-t8', '-At,r,s', '-a1'].map(tok => (
+                    <button
+                      key={tok}
+                      type="button"
+                      className="fs-sni-pill"
+                      onClick={() =>
+                        setCustomArgsInput(prev => (prev.trim() ? `${prev.trim()} ${tok}` : tok))
+                      }
+                    >
+                      + {tok}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                   <button
                     type="button"
-                    onClick={() => handleStepReport(-1)}
-                    disabled={availableReportStrategies.length <= 1}
-                    title="Предыдущий отчёт теста"
-                    aria-label="Предыдущий отчёт теста"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: 24,
-                      height: 22,
-                      borderRadius: 5,
-                      border: '1px solid rgba(148, 163, 184, 0.35)',
-                      background: 'rgba(30, 41, 59, 0.9)',
-                      color: availableReportStrategies.length > 1 ? '#f8fafc' : '#475569',
-                      cursor: availableReportStrategies.length > 1 ? 'pointer' : 'default',
-                      padding: 0,
-                    }}
+                    className="fs-btn"
+                    onClick={() => setCustomEditorOpen(false)}
                   >
-                    <IconChevronLeft size={14} />
+                    Отмена
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleStepReport(1)}
-                    disabled={availableReportStrategies.length <= 1}
-                    title="Следующий отчёт теста"
-                    aria-label="Следующий отчёт теста"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: 24,
-                      height: 22,
-                      borderRadius: 5,
-                      border: '1px solid rgba(148, 163, 184, 0.35)',
-                      background: 'rgba(30, 41, 59, 0.9)',
-                      color: availableReportStrategies.length > 1 ? '#f8fafc' : '#475569',
-                      cursor: availableReportStrategies.length > 1 ? 'pointer' : 'default',
-                      padding: 0,
-                    }}
+                    className="fs-btn"
+                    onClick={() => void handleSaveCustomStrategy()}
+                    style={{ background: '#10b981', color: '#fff', borderColor: '#10b981' }}
                   >
-                    <IconChevronRight size={14} />
+                    <IconCheck size={14} />
+                    Сохранить стратегию
                   </button>
-                  {availableReportStrategies.length > 0 && (
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Тестирование стратегий ByeDPI */}
+          <div
+            className="fs-proxy-box"
+            style={{
+              flexDirection: 'column',
+              alignItems: 'stretch',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>Тестирование стратегий ByeDPI (HTTP / TLS 1.2 / TLS 1.3 / Ping)</span>
+                  {bestByeDPISummary && (
                     <span
                       style={{
-                        fontSize: 10.5,
-                        padding: '1px 6px',
-                        borderRadius: 4,
-                        background: 'rgba(59, 130, 246, 0.18)',
-                        color: '#93c5fd',
-                        border: '1px solid rgba(59, 130, 246, 0.35)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        padding: '2px 7px',
+                        borderRadius: 6,
+                        color: '#10b981',
+                        background: 'rgba(16, 185, 129, 0.14)',
+                        border: '1px solid rgba(16, 185, 129, 0.35)',
                       }}
                     >
-                      {currentReportIndex >= 0 ? currentReportIndex + 1 : 1}/{availableReportStrategies.length}
+                      <IconTrophy size={12} />
+                      Лучшая: {byedpiNameById(bestByeDPISummary.strategy).split('·')[0].trim()} ({bestByeDPISummary.passedChecks}/{bestByeDPISummary.totalChecks} · {bestByeDPISummary.avgPingMs} мс)
                     </span>
                   )}
-                  <span style={{ fontWeight: 700, color: '#f8fafc' }}>
-                    Отчёт: {activeReport.strategy} (HTTP OK: {activeReport.summary.httpOk}, ERR: {activeReport.summary.httpErr}, UNSUP: {activeReport.summary.httpUnsup})
-                  </span>
                 </div>
-                <span style={{ color: '#38bdf8' }}>
-                  Успешно: {activeReport.summary.passedChecks}/{activeReport.summary.totalChecks} ({activeReport.summary.successRate}%) · Ср. пинг: {activeReport.summary.avgPingMs} мс
-                </span>
+                <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
+                  Поднимает изолированный экземпляр ciadpi.exe с выбранным SNI ({currentByeDPISni}) и проверяет доступность Discord, YouTube, Google, Cloudflare и DNS через SOCKS5.
+                </div>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {activeReport.targets.map(t => (
-                  <div
-                    key={t.name}
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'minmax(150px, 1.3fr) minmax(230px, 2fr) 95px',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '2px 0',
-                    }}
-                  >
-                    <span style={{ color: '#f1f5f9', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {t.name}
-                    </span>
-
-                    {t.isUrl ? (
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {[
-                          { label: 'HTTP', val: t.httpStatus },
-                          { label: 'TLS1.2', val: t.tls12 },
-                          { label: 'TLS1.3', val: t.tls13 },
-                        ].map(item => {
-                          const st = tokenBadgeStyle(item.val);
-                          return (
-                            <span
-                              key={item.label}
-                              style={{
-                                padding: '1px 6px',
-                                borderRadius: 4,
-                                fontSize: 10.5,
-                                fontWeight: 700,
-                                color: st.color,
-                                background: st.bg,
-                                border: `1px solid ${st.border}`,
-                              }}
-                            >
-                              {item.label}:{item.val || 'ERR'}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <span style={{ color: '#64748b', fontSize: 11 }}>ICMP / TCP DNS probe</span>
-                    )}
-
-                    <span
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {!testingByeDPI ? (
+                  <>
+                    <button
+                      type="button"
+                      className="fs-btn"
+                      onClick={() => void handleTestCurrentByeDPI()}
+                      disabled={!byedpiInfo?.found || updatingByeDPI}
+                    >
+                      <IconPlayerPlay size={14} />
+                      Тест текущей
+                    </button>
+                    <button
+                      type="button"
+                      className="fs-btn"
+                      onClick={() => void handleTestAllByeDPI()}
+                      disabled={!byedpiInfo?.found || updatingByeDPI}
                       style={{
-                        textAlign: 'right',
-                        fontWeight: 700,
-                        color: t.pingMs >= 0 ? '#22d3ee' : '#f59e0b',
+                        background: 'rgba(16, 185, 129, 0.14)',
+                        borderColor: 'rgba(16, 185, 129, 0.45)',
                       }}
                     >
-                      Ping: {t.pingText}
-                    </span>
-                  </div>
-                ))}
+                      <IconPlayerPlay size={14} />
+                      Протестировать все ({byedpiStrategiesList.length})
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="fs-btn"
+                    onClick={() => void handleStopByeDPITests()}
+                    style={{
+                      background: 'rgba(239, 68, 68, 0.16)',
+                      color: '#ef4444',
+                      borderColor: 'rgba(239, 68, 68, 0.4)',
+                    }}
+                  >
+                    <IconPlayerStop size={14} />
+                    Остановить тест
+                  </button>
+                )}
               </div>
             </div>
-          )}
-        </div>
-      </div>
 
-      {/* Оформление */}
-      <div className="fs-card">
-        <div className="fs-card-head">
-          <IconPalette size={16} />
-          <span>Оформление</span>
-        </div>
+            {testingByeDPI && byedpiProgress && (
+              <div
+                style={{
+                  fontSize: 12,
+                  fontFamily: 'monospace',
+                  padding: '7px 10px',
+                  borderRadius: 8,
+                  background: 'rgba(16, 185, 129, 0.12)',
+                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                  color: '#10b981',
+                }}
+              >
+                [{byedpiProgress.currentIndex}/{byedpiProgress.totalStrategies}] {byedpiProgress.phase}
+              </div>
+            )}
 
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">Тема интерфейса</span>
-            <span className="fs-row-desc">
-              {theme === 'auto'
-                ? `Автоматически подстраивается под тему Windows (сейчас: ${themeStore.getResolved() === 'dark' ? 'тёмная' : 'светлая'}).`
-                : 'Выберите светлую, тёмную тему или режим «Авто» по настройкам системы.'}
-            </span>
+            {sortedByeDPISummaryIds.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {sortedByeDPISummaryIds.map(id => {
+                  const sm = byedpiSummaries[id];
+                  if (!sm || sm.totalChecks <= 0) return null;
+                  const isSelected = activeByeDPIReport?.strategy === id || (!activeByeDPIReport && id === currentByeDPIId);
+                  const shortName = byedpiNameById(id).split('·')[0].trim();
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="fs-btn"
+                      style={{
+                        padding: '4px 8px',
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        borderColor: isSelected ? '#10b981' : undefined,
+                        background: isSelected ? 'rgba(16, 185, 129, 0.14)' : undefined,
+                      }}
+                      onClick={() => {
+                        if (byedpiReports[id]) {
+                          setActiveByeDPIReport(byedpiReports[id]);
+                        }
+                        void handleSelectByeDPIStrategy(id);
+                      }}
+                      title={`Показать отчёт и выбрать стратегию ${byedpiNameById(id)}`}
+                    >
+                      {sm.best ? '★ ' : ''}
+                      {shortName}:{' '}
+                      <span style={{ color: sm.successRate >= 80 ? '#10b981' : sm.successRate >= 50 ? '#f59e0b' : '#ef4444' }}>
+                        {sm.passedChecks}/{sm.totalChecks}
+                      </span>{' '}
+                      · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {activeByeDPIReport && activeByeDPIReport.targets && activeByeDPIReport.targets.length > 0 && (
+              <div
+                style={{
+                  borderRadius: 9,
+                  padding: '10px 12px',
+                  background: '#0f172a',
+                  color: '#e2e8f0',
+                  fontFamily: 'monospace',
+                  fontSize: 11.5,
+                  maxHeight: 270,
+                  overflowY: 'auto',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    paddingBottom: 6,
+                    marginBottom: 6,
+                    borderBottom: '1px solid rgba(148, 163, 184, 0.2)',
+                    color: '#94a3b8',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => handleStepByeDPIReport(-1)}
+                      disabled={availableByeDPIReportIds.length <= 1}
+                      title="Предыдущий отчёт теста ByeDPI"
+                      aria-label="Предыдущий отчёт теста ByeDPI"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 24,
+                        height: 22,
+                        borderRadius: 5,
+                        border: '1px solid rgba(148, 163, 184, 0.35)',
+                        background: 'rgba(30, 41, 59, 0.9)',
+                        color: availableByeDPIReportIds.length > 1 ? '#f8fafc' : '#475569',
+                        cursor: availableByeDPIReportIds.length > 1 ? 'pointer' : 'default',
+                        padding: 0,
+                      }}
+                    >
+                      <IconChevronLeft size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStepByeDPIReport(1)}
+                      disabled={availableByeDPIReportIds.length <= 1}
+                      title="Следующий отчёт теста ByeDPI"
+                      aria-label="Следующий отчёт теста ByeDPI"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 24,
+                        height: 22,
+                        borderRadius: 5,
+                        border: '1px solid rgba(148, 163, 184, 0.35)',
+                        background: 'rgba(30, 41, 59, 0.9)',
+                        color: availableByeDPIReportIds.length > 1 ? '#f8fafc' : '#475569',
+                        cursor: availableByeDPIReportIds.length > 1 ? 'pointer' : 'default',
+                        padding: 0,
+                      }}
+                    >
+                      <IconChevronRight size={14} />
+                    </button>
+                    {availableByeDPIReportIds.length > 0 && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: '1px 6px',
+                          borderRadius: 4,
+                          background: 'rgba(16, 185, 129, 0.18)',
+                          color: '#6ee7b7',
+                          border: '1px solid rgba(16, 185, 129, 0.35)',
+                        }}
+                      >
+                        {currentByeDPIReportIndex >= 0 ? currentByeDPIReportIndex + 1 : 1}/{availableByeDPIReportIds.length}
+                      </span>
+                    )}
+                    <span style={{ fontWeight: 700, color: '#f8fafc' }}>
+                      Отчёт: {byedpiNameById(activeByeDPIReport.strategy)} (HTTP OK: {activeByeDPIReport.summary.httpOk}, ERR: {activeByeDPIReport.summary.httpErr}, UNSUP: {activeByeDPIReport.summary.httpUnsup})
+                    </span>
+                  </div>
+                  <span style={{ color: '#38bdf8' }}>
+                    Успешно: {activeByeDPIReport.summary.passedChecks}/{activeByeDPIReport.summary.totalChecks} ({activeByeDPIReport.summary.successRate}%) · Ср. пинг: {activeByeDPIReport.summary.avgPingMs} мс
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {activeByeDPIReport.targets.map(t => (
+                    <div
+                      key={t.name}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(150px, 1.3fr) minmax(230px, 2fr) 95px',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '2px 0',
+                      }}
+                    >
+                      <span style={{ color: '#f1f5f9', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {t.name}
+                      </span>
+
+                      {t.isUrl ? (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {[
+                            { label: 'HTTP', val: t.httpStatus },
+                            { label: 'TLS1.2', val: t.tls12 },
+                            { label: 'TLS1.3', val: t.tls13 },
+                          ].map(item => {
+                            const st = tokenBadgeStyle(item.val);
+                            return (
+                              <span
+                                key={item.label}
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: 4,
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  color: st.color,
+                                  background: st.bg,
+                                  border: `1px solid ${st.border}`,
+                                }}
+                              >
+                                {item.label}:{item.val || 'ERR'}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span style={{ color: '#64748b', fontSize: 11 }}>ICMP / TCP DNS probe</span>
+                      )}
+
+                      <span
+                        style={{
+                          textAlign: 'right',
+                          fontWeight: 700,
+                          color: t.pingMs >= 0 ? '#22d3ee' : '#f59e0b',
+                        }}
+                      >
+                        Ping: {t.pingText}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-          <div className="fs-theme-seg" role="group" aria-label="Выбор темы интерфейса">
-            <button
-              type="button"
-              className={`fs-theme-btn${theme === 'light' ? ' fs-theme-btn--active' : ''}`}
-              onClick={() => themeStore.set('light')}
-            >
-              <IconSun size={14} />
-              Светлая
-            </button>
-            <button
-              type="button"
-              className={`fs-theme-btn${theme === 'dark' ? ' fs-theme-btn--active' : ''}`}
-              onClick={() => themeStore.set('dark')}
-            >
-              <IconMoon size={14} />
-              Тёмная
-            </button>
-            <button
-              type="button"
-              className={`fs-theme-btn${theme === 'auto' ? ' fs-theme-btn--active' : ''}`}
-              onClick={() => themeStore.set('auto')}
-            >
-              <IconDeviceDesktop size={14} />
-              Авто
-            </button>
-          </div>
         </div>
-      </div>
-
-      {/* Запуск и трей */}
-      <div className="fs-card">
-        <div className="fs-card-head">
-          <IconRocket size={16} />
-          <span>Запуск и системный трей</span>
-        </div>
-
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">Автоподключение при запуске</span>
-            <span className="fs-row-desc">
-              Сразу подключаться к последнему выбранному серверу (включая Zapret или WDTT) с текущим режимом.
-            </span>
-          </div>
-          <button
-            type="button"
-            className={`fs-toggle fs-toggle--${settings.autoConnect ? 'on' : 'off'}`}
-            aria-label={settings.autoConnect ? 'Отключить автоподключение' : 'Включить автоподключение'}
-            onClick={() => {
-              const next = !settings.autoConnect;
-              update('autoConnect', next);
-              toastStore.show(
-                next ? 'Автоподключение при запуске включено' : 'Автоподключение при запуске выключено',
-                2500,
-              );
-            }}
-          />
-        </div>
-
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">Запускать свёрнутым в трей</span>
-            <span className="fs-row-desc">
-              Открывать программу сразу в системном трее без показа главного окна (при разворачивании из трея окно всегда выводится поверх всех окон и получает фокус).
-            </span>
-          </div>
-          <button
-            type="button"
-            className={`fs-toggle fs-toggle--${settings.startMinimized ? 'on' : 'off'}`}
-            aria-label={settings.startMinimized ? 'Отключить запуск в трее' : 'Включить запуск в трее'}
-            onClick={() => void handleToggleStartMinimized()}
-          />
-        </div>
-      </div>
-
-      {/* Прокси для mihomo */}
-      <div className="fs-card">
-        <div className="fs-card-head">
-          <IconNetwork size={16} />
-          <span>Прокси для mihomo (SOCKS5)</span>
-        </div>
-
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">
-              Режим SOCKS5-прокси
-              <span className="fs-badge">TCP + UDP</span>
-            </span>
-            <span className="fs-row-desc">
-              Чистый userspace-туннель без Wintun и системных маршрутов. Совместим и с серверами WDTT, и с режимом Zapret.
-            </span>
-          </div>
-          <button
-            type="button"
-            className={`fs-toggle fs-toggle--proxy fs-toggle--${proxyEnabled ? 'on' : 'off'}`}
-            aria-label={proxyEnabled ? 'Отключить режим SOCKS5-прокси' : 'Включить режим SOCKS5-прокси'}
-            onClick={handleToggleProxy}
-          />
-        </div>
-
-        <div className="fs-proxy-box">
-          <div className="fs-proxy-addr">
-            <span>socks5://127.0.0.1 :</span>
-            <input
-              type="number"
-              className="fs-port-input"
-              min={1024}
-              max={65535}
-              value={proxyPort}
-              onChange={e => {
-                const v = parseInt(e.target.value, 10);
-                if (!Number.isNaN(v) && v >= 1 && v <= 65535) {
-                  update('proxyPort', v);
-                  if (proxyEnabled && v >= 1024) {
-                    void syncProxyStandbyBackend(true, v);
-                  }
-                }
-              }}
-            />
-          </div>
-          <button type="button" className="fs-btn" onClick={() => void handleCopyMihomo()}>
-            {copiedMihomo ? <IconCheck size={14} /> : <IconCopy size={14} />}
-            {copiedMihomo ? 'Скопировано!' : 'Копировать YAML для mihomo'}
-          </button>
-        </div>
-      </div>
-
-      {/* Обновления и диагностика */}
-      <div className="fs-card">
-        <div className="fs-card-head">
-          <IconRefresh size={16} />
-          <span>Обновления и диагностика</span>
-        </div>
-
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">Проверить обновления</span>
-            <span className="fs-row-desc">
-              Текущая версия: v{version}. Ручная проверка показывает доступный релиз даже при включённой паузе уведомлений.
-            </span>
-          </div>
-          <button
-            type="button"
-            className="fs-btn"
-            disabled={checkingUpdate}
-            onClick={() => void handleCheckUpdate()}
-          >
-            <IconRefresh size={14} className={checkingUpdate ? 'fs-spin' : undefined} />
-            {checkingUpdate ? 'Проверка...' : 'Проверить сейчас'}
-          </button>
-        </div>
-
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">
-              Приостановить обновления
-              {isUpdatePaused && (
-                <span className="fs-badge">
-                  {updatePause.skippedVersion ? `пропуск v${updatePause.skippedVersion}` : 'след. версия'}
-                </span>
-              )}
-            </span>
-            <span className="fs-row-desc">
-              Пропустить следующее обновление — уведомление появится снова только при выходе ещё более новой версии.
-            </span>
-          </div>
-          <button
-            type="button"
-            className={`fs-toggle fs-toggle--${isUpdatePaused ? 'on' : 'off'}`}
-            aria-label={isUpdatePaused ? 'Возобновить уведомления об обновлениях' : 'Приостановить обновления'}
-            onClick={() => {
-              const next = !isUpdatePaused;
-              setPauseNextUpdate(next);
-              setUpdatePause(getUpdatePauseState());
-              toastStore.show(
-                next
-                  ? 'Следующее обновление будет пропущено (напомним через одно)'
-                  : 'Уведомления об обновлениях включены',
-                3500,
-              );
-            }}
-          />
-        </div>
-
-        <div className="fs-row">
-          <div className="fs-row-text">
-            <span className="fs-row-label">Лог последнего автообновления</span>
-            <span className="fs-row-desc">Открыть файл %TEMP%\mwpwdtt-last-update.log в системном редакторе.</span>
-          </div>
-          <button type="button" className="fs-btn" onClick={() => void handleOpenUpdateLog()}>
-            <IconFileText size={14} />
-            Открыть лог
-          </button>
-        </div>
-      </div>
+      )}
     </div>
   );
 }
