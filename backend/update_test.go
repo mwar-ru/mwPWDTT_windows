@@ -100,3 +100,45 @@ func TestFetchReleaseViaAPICachesETagAndHandles304(t *testing.T) {
 		t.Fatalf("cached 304 fetch failed: %v, %+v", err, rel2)
 	}
 }
+
+func TestCheckUpdateReturnsCurrentVersionNotesAndReinstallAssets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/web/latest":
+			w.Header().Set("Location", "https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/v1.6.0-st.24")
+			w.WriteHeader(http.StatusFound)
+		case "/raw/v1.6.0-st.24/RELEASE_NOTES.md":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("## Что нового в v1.6.0-st.24\n- Просмотр описания текущей версии"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldWeb := githubWebLatestRedirectURL
+	oldRaw := githubRawReleaseNotesFmt
+	githubWebLatestRedirectURL = srv.URL + "/web/latest"
+	githubRawReleaseNotesFmt = srv.URL + "/raw/%s/RELEASE_NOTES.md"
+	defer func() {
+		githubWebLatestRedirectURL = oldWeb
+		githubRawReleaseNotesFmt = oldRaw
+	}()
+
+	info, err := CheckUpdate("1.6.0-st.24")
+	if err != nil {
+		t.Fatalf("CheckUpdate current version failed: %v", err)
+	}
+	if info.Available {
+		t.Fatalf("expected Available=false for current version, got true")
+	}
+	if info.Version != "1.6.0-st.24" {
+		t.Fatalf("expected Version=1.6.0-st.24, got %q", info.Version)
+	}
+	if info.Body == "" {
+		t.Fatalf("expected release notes Body to be populated for current version")
+	}
+	if info.AssetName != "mwPWDTT_windows-amd64-v1.6.0-st.24.zip" || info.URL == "" || info.ChecksumsURL == "" {
+		t.Fatalf("expected reinstall asset metadata, got %+v", info)
+	}
+}

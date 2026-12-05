@@ -1186,13 +1186,22 @@ export default function ForkSettings() {
       if (info.available) {
         window.dispatchEvent(
           new CustomEvent('mwpwdtt:show-update', {
-            detail: { version: info.version, body: info.body, url: info.url },
+            detail: { version: info.version, body: info.body, url: info.url, isCurrentVersion: false },
           }),
         );
       } else if (errMsg) {
         toastStore.show(`Ошибка проверки обновлений: ${errMsg}`, 4500);
       } else {
-        toastStore.show(`Установлена актуальная версия (v${version})`, 3500);
+        window.dispatchEvent(
+          new CustomEvent('mwpwdtt:show-update', {
+            detail: {
+              version: info.version || version,
+              body: info.body || '',
+              url: info.url || '',
+              isCurrentVersion: true,
+            },
+          }),
+        );
       }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -1544,7 +1553,7 @@ export default function ForkSettings() {
               <div className="fs-row-text">
                 <span className="fs-row-label">Проверить обновления</span>
                 <span className="fs-row-desc">
-                  Текущая версия: v{version}. Ручная проверка показывает доступный релиз даже при включённой паузе уведомлений.
+                  Текущая версия: v{version}. Показывает доступный релиз или описание текущей версии с возможностью переустановки.
                 </span>
               </div>
               <button

@@ -68,14 +68,19 @@ function useWailsEvents() {
 const RETRY_MS = 5 * 60 * 1000;
 
 function useUpdateChecker() {
-  const [updateInfo, setUpdateInfo] = useState<{ version: string; body: string; url: string } | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<{
+    version: string;
+    body: string;
+    url: string;
+    isCurrentVersion?: boolean;
+  } | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const check = () => {
       CheckUpdate().then(info => {
         if (info.available && shouldNotifyUpdate(info.version)) {
-          setUpdateInfo({ version: info.version, body: info.body, url: info.url });
+          setUpdateInfo({ version: info.version, body: info.body, url: info.url, isCurrentVersion: false });
         }
       }).catch(() => {
         timerRef.current = setTimeout(check, RETRY_MS);
@@ -83,7 +88,12 @@ function useUpdateChecker() {
     };
     check();
     const onShowUpdate = (e: Event) => {
-      const detail = (e as CustomEvent<{ version: string; body: string; url: string }>).detail;
+      const detail = (e as CustomEvent<{
+        version: string;
+        body: string;
+        url: string;
+        isCurrentVersion?: boolean;
+      }>).detail;
       if (detail?.version) setUpdateInfo(detail);
     };
     window.addEventListener('mwpwdtt:show-update', onShowUpdate);
@@ -345,6 +355,7 @@ export default function App() {
           version={updateInfo.version}
           body={updateInfo.body}
           url={updateInfo.url}
+          isCurrentVersion={updateInfo.isCurrentVersion}
           onClose={closeUpdate}
         />
       )}

@@ -193,20 +193,7 @@ func fetchReleaseViaWebRedirect(webLatestURL string, usePhysical bool) (*githubR
 	dlBase := fmt.Sprintf("https://github.com/mwar-ru/mwPWDTT_windows/releases/download/%s", tag)
 	htmlURL := fmt.Sprintf("https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/%s", tag)
 
-	var notesBody string
-	notesClient := newResilientHTTPClient(5*time.Second, usePhysical, true)
-	notesReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf(githubRawReleaseNotesFmt, tag), nil)
-	if err == nil {
-		notesReq.Header.Set("User-Agent", "mwPWDTT_windows")
-		if nResp, nErr := notesClient.Do(notesReq); nErr == nil {
-			if nResp.StatusCode == http.StatusOK {
-				if raw, rErr := io.ReadAll(io.LimitReader(nResp.Body, 64*1024)); rErr == nil {
-					notesBody = strings.TrimSpace(string(raw))
-				}
-			}
-			_ = nResp.Body.Close()
-		}
-	}
+	notesBody := fetchReleaseNotesForTag(tag, usePhysical)
 
 	rel := &githubReleasePayload{
 		TagName: tag,
@@ -230,6 +217,28 @@ func fetchReleaseViaWebRedirect(webLatestURL string, usePhysical bool) (*githubR
 		},
 	)
 	return rel, nil
+}
+
+func fetchReleaseNotesForTag(tag string, usePhysical bool) string {
+	notesClient := newResilientHTTPClient(5*time.Second, usePhysical, true)
+	notesReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf(githubRawReleaseNotesFmt, tag), nil)
+	if err != nil {
+		return ""
+	}
+	notesReq.Header.Set("User-Agent", "mwPWDTT_windows")
+	nResp, nErr := notesClient.Do(notesReq)
+	if nErr != nil {
+		return ""
+	}
+	defer nResp.Body.Close()
+	if nResp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, rErr := io.ReadAll(io.LimitReader(nResp.Body, 64*1024))
+	if rErr != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
@@ -264,10 +273,8 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 
 	latest := strings.TrimPrefix(strings.TrimSpace(release.TagName), "v")
 	current := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
-	log.Printf("[UPDATE] Release: %s, Current: %s, isNewer: %v", latest, current, isNewer(latest, current))
-	if !isNewer(latest, current) {
-		return &UpdateInfo{Available: false, Version: current}, nil
-	}
+	newer := isNewer(latest, current)
+	log.Printf("[UPDATE] Release: %s, Current: %s, isNewer: %v", latest, current, newer)
 
 	var downloadURL, checksumsURL, assetName string
 	for _, asset := range release.Assets {
@@ -284,11 +291,32 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 		downloadURL = release.HTMLURL
 	}
 
+	body := strings.TrimSpace(release.Body)
+	if !newer {
+		// Current version is already up-to-date: return its release notes and reinstall asset URLs.
+		if body == "" && current != "" {
+			for _, phys := range []bool{false, true} {
+				if fetched := fetchReleaseNotesForTag("v"+current, phys); fetched != "" {
+					body = fetched
+					break
+				}
+			}
+		}
+		return &UpdateInfo{
+			Available:    false,
+			Version:      current,
+			URL:          downloadURL,
+			Body:         body,
+			ChecksumsURL: checksumsURL,
+			AssetName:    assetName,
+		}, nil
+	}
+
 	return &UpdateInfo{
 		Available:    true,
 		Version:      latest,
 		URL:          downloadURL,
-		Body:         release.Body,
+		Body:         body,
 		ChecksumsURL: checksumsURL,
 		AssetName:    assetName,
 	}, nil

@@ -23,11 +23,21 @@ import (
 // InstallUpdate downloads the latest Windows release zip, verifies SHA256SUMS.txt,
 // swaps mwPWDTT_windows.exe after graceful shutdown, and relaunches the app.
 func (a *App) InstallUpdate() error {
+	return a.installUpdate(false)
+}
+
+// ReinstallCurrentVersion downloads and reinstalls the latest/current Windows release zip
+// even when the app is already running the latest version.
+func (a *App) ReinstallCurrentVersion() error {
+	return a.installUpdate(true)
+}
+
+func (a *App) installUpdate(allowReinstall bool) error {
 	info, err := CheckUpdate(Version)
 	if err != nil {
 		return fmt.Errorf("check release: %w", err)
 	}
-	if !info.Available {
+	if !info.Available && !allowReinstall {
 		return fmt.Errorf("already on latest version v%s", Version)
 	}
 	if info.URL == "" || !strings.HasSuffix(strings.ToLower(info.AssetName), ".zip") {
