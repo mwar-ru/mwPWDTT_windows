@@ -10,12 +10,20 @@ interface Props {
   body: string;
   url: string;
   isCurrentVersion?: boolean;
+  isPostUpdate?: boolean;
   onClose: () => void;
 }
 
 const RELEASES_FALLBACK = 'https://github.com/mwar-ru/mwPWDTT_windows/releases';
 
-export default function UpdateModal({ version, body, url, isCurrentVersion = false, onClose }: Props) {
+export default function UpdateModal({
+  version,
+  body,
+  url,
+  isCurrentVersion = false,
+  isPostUpdate = false,
+  onClose,
+}: Props) {
   const trimmedBody = (body || '').trim();
   const sanitizedHtml = trimmedBody ? renderMarkdown(trimmedBody) : '';
   const [updating, setUpdating] = useState(false);
@@ -127,7 +135,11 @@ export default function UpdateModal({ version, body, url, isCurrentVersion = fal
             </div>
             <div>
               <div className="upd-title">
-                {isCurrentVersion ? 'Установлена актуальная версия' : 'Доступно обновление'}
+                {isPostUpdate
+                  ? 'Обновление установлено — что нового'
+                  : isCurrentVersion
+                    ? 'Установлена актуальная версия'
+                    : 'Доступно обновление'}
               </div>
               <div className="upd-version">v{version}</div>
             </div>

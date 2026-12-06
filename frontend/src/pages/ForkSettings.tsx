@@ -26,12 +26,14 @@ import {
   IconPencil,
   IconX,
   IconCloudDownload,
+  IconArrowsSort,
 } from '@tabler/icons-react';
 import appIcon from '../assets/app-icon.png';
 import { settingsStore } from '../lib/store';
 import type {
   AppSettings,
   ByeDPIInfo,
+  ByeDPISNITestResult,
   ByeDPIStrategyPreset,
   ByeDPISyncResult,
   ZapretInfo,
@@ -41,8 +43,16 @@ import type {
 } from '../lib/types';
 import {
   formatByeDPIStrategyLabel,
+  formatSortModeLabel,
   formatZapretStrategyLabel,
+  getByeDPISniSummary,
+  hasAnyTestResults,
+  nextSortMode,
+  resolveEffectiveSortMode,
+  sortByeDPISnisByMode,
+  sortByeDPIStrategiesByMode,
   sortZapretStrategies,
+  sortZapretStrategiesByMode,
 } from '../lib/types';
 import { CheckUpdate, GetVersion } from '../../wailsjs/go/backend/App';
 import { EventsOn, BrowserOpenURL } from '../../wailsjs/runtime/runtime';
@@ -114,6 +124,7 @@ type WailsAppExt = {
   TestAllZapretStrategies?: () => Promise<ZapretStrategyTestReport[]>;
   StopZapretTests?: () => Promise<void>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
+  SetZapretStrategySort?: (sortMode: string) => Promise<ZapretInfo>;
   PickZapretDirDialog?: () => Promise<string>;
   // ByeDPI bindings
   GetByeDPIInfo?: () => Promise<ByeDPIInfo>;
@@ -122,6 +133,8 @@ type WailsAppExt = {
   InstallByeDPIVersion?: (targetVersion: string) => Promise<ByeDPIInfo>;
   OpenByeDPIReleasesPage?: () => Promise<void>;
   SetByeDPIConfig?: (customDir: string, strategy: string, sni: string, systemProxy: boolean) => Promise<ByeDPIInfo>;
+  SetByeDPIStrategySort?: (sortMode: string) => Promise<ByeDPIInfo>;
+  SetByeDPISNISort?: (sortMode: string) => Promise<ByeDPIInfo>;
   SaveByeDPICustomStrategy?: (id: string, name: string, args: string) => Promise<ByeDPIInfo>;
   DeleteByeDPICustomStrategy?: (id: string) => Promise<ByeDPIInfo>;
   AddByeDPISNI?: (sni: string) => Promise<ByeDPIInfo>;
@@ -129,6 +142,7 @@ type WailsAppExt = {
   SyncByeDPIWithByeByeDPI?: () => Promise<ByeDPISyncResult>;
   PickByeDPIDirDialog?: () => Promise<string>;
   GetByeDPITestSummaries?: () => Promise<Record<string, ZapretStrategySummary>>;
+  GetByeDPISNITestSummaries?: () => Promise<Record<string, ByeDPISNITestResult>>;
   GetByeDPITestReports?: () => Promise<Record<string, ZapretStrategyTestReport>>;
   TestByeDPIStrategy?: (strategyId: string) => Promise<ZapretStrategyTestReport>;
   TestByeDPIStrategyWithSNIs?: (strategyId: string, snis: string[], forceSni: boolean) => Promise<ZapretStrategyTestReport>;
@@ -216,6 +230,7 @@ export default function ForkSettings() {
   const [customNameInput, setCustomNameInput] = useState<string>('');
   const [customArgsInput, setCustomArgsInput] = useState<string>('');
   const [byedpiSummaries, setByeDPISummaries] = useState<Record<string, ZapretStrategySummary>>({});
+  const [byedpiSniSummaries, setByeDPISniSummaries] = useState<Record<string, ByeDPISNITestResult>>({});
   const [byedpiReports, setByeDPIReports] = useState<Record<string, ZapretStrategyTestReport>>({});
   const [testingByeDPI, setTestingByeDPI] = useState(false);
   const [byedpiProgress, setByeDPIProgress] = useState<ZapretTestProgress | null>(null);
@@ -272,6 +287,12 @@ export default function ForkSettings() {
           window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
         }
       }
+      if (ext?.GetByeDPISNITestSummaries) {
+        const sniMap = await ext.GetByeDPISNITestSummaries();
+        if (sniMap) {
+          setByeDPISniSummaries(sniMap);
+        }
+      }
       if (ext?.GetByeDPITestReports) {
         const repMap = await ext.GetByeDPITestReports();
         if (repMap && Object.keys(repMap).length > 0) {
@@ -301,6 +322,9 @@ export default function ForkSettings() {
           latestVersion: prev?.latestVersion || localInfo.latestVersion,
           updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
         }));
+        if (localInfo.strategySort) {
+          update('zapretStrategySort', localInfo.strategySort as AppSettings['zapretStrategySort']);
+        }
       }
       void refreshTestSummaries();
       if (checkRemote && ext?.CheckZapretUpdate) {
@@ -315,7 +339,7 @@ export default function ForkSettings() {
     } catch {
       // ignore
     }
-  }, [refreshTestSummaries]);
+  }, [refreshTestSummaries, update]);
 
   const refreshByeDPI = useCallback(async (checkRemote = true) => {
     try {
@@ -327,6 +351,15 @@ export default function ForkSettings() {
           latestVersion: prev?.latestVersion || localInfo.latestVersion,
           updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
         }));
+        if (localInfo.strategySort) {
+          update('byedpiStrategySort', localInfo.strategySort as AppSettings['byedpiStrategySort']);
+        }
+        if (localInfo.sniSort) {
+          update('byedpiSniSort', localInfo.sniSort as AppSettings['byedpiSniSort']);
+        }
+        if (localInfo.sniTestSummaries) {
+          setByeDPISniSummaries(localInfo.sniTestSummaries);
+        }
         if (localInfo.sniPresets && localInfo.sniPresets.length > 0) {
           setByeDPITestSnis(prev => {
             const valid = prev.filter(x => localInfo.sniPresets.includes(x));
@@ -340,6 +373,9 @@ export default function ForkSettings() {
         try {
           const remoteInfo = await ext.CheckByeDPIUpdate();
           setByeDPIInfo(remoteInfo);
+          if (remoteInfo.sniTestSummaries) {
+            setByeDPISniSummaries(remoteInfo.sniTestSummaries);
+          }
         } finally {
           setCheckingByeDPIVer(false);
         }
@@ -347,7 +383,7 @@ export default function ForkSettings() {
     } catch {
       // ignore
     }
-  }, [refreshByeDPISummaries]);
+  }, [refreshByeDPISummaries, update]);
 
   useEffect(() => {
     const unsubSettings = settingsStore.subscribe(s => setSettings(s));
@@ -1232,14 +1268,45 @@ export default function ForkSettings() {
   };
 
   // ═══════════════════════════════════════════════════
-  // ZAPRET DERIVED STATE
+  // ZAPRET DERIVED STATE & SORTING
   // ═══════════════════════════════════════════════════
 
-  const strategiesList = sortZapretStrategies(
+  const hasZapretTests = hasAnyTestResults(testSummaries);
+  const zapretStrategySortMode = resolveEffectiveSortMode(
+    settings.zapretStrategySort || zapretInfo?.strategySort,
+    hasZapretTests,
+  );
+
+  const rawZapretStrategies =
     zapretInfo?.strategies && zapretInfo.strategies.length > 0
       ? zapretInfo.strategies
-      : ['general.bat', 'general (ALT).bat', 'general (ALT2).bat', 'general (ALT3).bat'],
+      : ['general.bat', 'general (ALT).bat', 'general (ALT2).bat', 'general (ALT3).bat'];
+
+  const strategiesList = sortZapretStrategiesByMode(
+    rawZapretStrategies,
+    zapretStrategySortMode,
+    testSummaries,
   );
+
+  const handleCycleZapretStrategySort = async () => {
+    const next = nextSortMode(zapretStrategySortMode);
+    update('zapretStrategySort', next);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetZapretStrategySort) {
+        const info = await ext.SetZapretStrategySort(next);
+        setZapretInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
+      }
+    } catch {
+      // ignore outside Wails
+    }
+    window.dispatchEvent(new Event('mwpwdtt:zapret-summaries-updated'));
+    toastStore.show(`Сортировка стратегий Zapret: ${formatSortModeLabel(next)}`, 2400);
+  };
 
   const currentStrategy =
     settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
@@ -1257,14 +1324,18 @@ export default function ForkSettings() {
   const bestSummary = Object.values(testSummaries).find(s => s.best);
   const currentSummary = testSummaries[currentStrategy];
 
-  const sortedSummaryStrategies = sortZapretStrategies(
-    Array.from(new Set([...strategiesList, ...Object.keys(testSummaries)])).filter(
+  const sortedSummaryStrategies = sortZapretStrategiesByMode(
+    Array.from(new Set([...rawZapretStrategies, ...Object.keys(testSummaries)])).filter(
       st => (testSummaries[st]?.totalChecks ?? 0) > 0,
     ),
+    zapretStrategySortMode,
+    testSummaries,
   );
 
-  const availableReportStrategies = sortZapretStrategies(
+  const availableReportStrategies = sortZapretStrategiesByMode(
     Object.keys(testReports).filter(k => (testReports[k]?.targets?.length ?? 0) > 0),
+    zapretStrategySortMode,
+    testSummaries,
   );
   const currentReportIndex = activeReport
     ? availableReportStrategies.indexOf(activeReport.strategy)
@@ -1282,22 +1353,85 @@ export default function ForkSettings() {
   };
 
   // ═══════════════════════════════════════════════════
-  // BYEDPI DERIVED STATE
+  // BYEDPI DERIVED STATE & SORTING
   // ═══════════════════════════════════════════════════
 
-  const byedpiStrategiesList =
+  const hasByeDPIStrategyTests = hasAnyTestResults(byedpiSummaries);
+  const byedpiStrategySortMode = resolveEffectiveSortMode(
+    settings.byedpiStrategySort || byedpiInfo?.strategySort,
+    hasByeDPIStrategyTests,
+  );
+
+  const hasByeDPISniTests = hasAnyTestResults(byedpiSniSummaries);
+  const byedpiSniSortMode = resolveEffectiveSortMode(
+    settings.byedpiSniSort || byedpiInfo?.sniSort,
+    hasByeDPISniTests,
+  );
+
+  const rawByeDPIStrategies =
     byedpiInfo?.strategies && byedpiInfo.strategies.length > 0
       ? byedpiInfo.strategies
       : FALLBACK_BYEDPI_PRESETS;
+
+  const byedpiStrategiesList = sortByeDPIStrategiesByMode(
+    rawByeDPIStrategies,
+    byedpiStrategySortMode,
+    byedpiSummaries,
+  );
+
+  const handleCycleByeDPIStrategySort = async () => {
+    const next = nextSortMode(byedpiStrategySortMode);
+    update('byedpiStrategySort', next);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetByeDPIStrategySort) {
+        const info = await ext.SetByeDPIStrategySort(next);
+        setByeDPIInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
+      }
+    } catch {
+      // ignore outside Wails
+    }
+    window.dispatchEvent(new Event('mwpwdtt:byedpi-summaries-updated'));
+    toastStore.show(`Сортировка стратегий ByeDPI: ${formatSortModeLabel(next)}`, 2400);
+  };
+
+  const handleCycleByeDPISniSort = async () => {
+    const next = nextSortMode(byedpiSniSortMode);
+    update('byedpiSniSort', next);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetByeDPISNISort) {
+        const info = await ext.SetByeDPISNISort(next);
+        setByeDPIInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
+      }
+    } catch {
+      // ignore outside Wails
+    }
+    toastStore.show(`Сортировка списка Fake SNI: ${formatSortModeLabel(next)}`, 2400);
+  };
+
   const currentByeDPIId =
     settings.byedpiStrategy || byedpiInfo?.selected || 'win_default';
   const currentByeDPIPreset =
     byedpiStrategiesList.find(s => s.id === currentByeDPIId) || byedpiStrategiesList[0];
   const currentByeDPISni = settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
-  const byedpiSniPresets =
+  const rawByeDPISniPresets =
     byedpiInfo?.sniPresets && byedpiInfo.sniPresets.length > 0
       ? byedpiInfo.sniPresets
       : FALLBACK_SNI_PRESETS;
+  const byedpiSniPresets = sortByeDPISnisByMode(
+    rawByeDPISniPresets,
+    byedpiSniSortMode,
+    byedpiSniSummaries,
+  );
   const byedpiSystemProxy = settings.byedpiSystemProxy !== false;
 
   const byedpiInstalled = byedpiInfo?.installedVersion || '';
@@ -1314,20 +1448,25 @@ export default function ForkSettings() {
   const currentByeDPISummary = byedpiSummaries[currentByeDPIId];
 
   const byedpiNameById = (id: string) =>
-    byedpiStrategiesList.find(s => s.id === id)?.name || id;
+    rawByeDPIStrategies.find(s => s.id === id)?.name || id;
 
-  const sortedByeDPISummaryIds = sortZapretStrategies(
-    Array.from(
-      new Set([
-        ...byedpiStrategiesList.map(s => s.id),
-        ...Object.keys(byedpiSummaries),
-      ]),
-    ).filter(id => (byedpiSummaries[id]?.totalChecks ?? 0) > 0),
-  );
+  const sortedByeDPISummaryIds = byedpiStrategiesList
+    .map(s => s.id)
+    .concat(
+      Object.keys(byedpiSummaries).filter(
+        id => !rawByeDPIStrategies.some(s => s.id === id),
+      ),
+    )
+    .filter(id => (byedpiSummaries[id]?.totalChecks ?? 0) > 0);
 
-  const availableByeDPIReportIds = sortZapretStrategies(
-    Object.keys(byedpiReports).filter(k => (byedpiReports[k]?.targets?.length ?? 0) > 0),
-  );
+  const availableByeDPIReportIds = byedpiStrategiesList
+    .map(s => s.id)
+    .concat(
+      Object.keys(byedpiReports).filter(
+        id => !rawByeDPIStrategies.some(s => s.id === id),
+      ),
+    )
+    .filter(k => (byedpiReports[k]?.targets?.length ?? 0) > 0);
   const currentByeDPIReportIndex = activeByeDPIReport
     ? availableByeDPIReportIds.indexOf(activeByeDPIReport.strategy)
     : -1;
@@ -1811,21 +1950,32 @@ export default function ForkSettings() {
                 )}
               </span>
               <span className="fs-row-desc">
-                Выбранная стратегия сохраняется в config.json. При включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
+                Выбранная стратегия и порядок сортировки сохраняются в config.json. При включённом «Прокси mihomo» трафик из 127.0.0.1:{proxyPort} также проходит через Zapret.
               </span>
             </div>
-            <select
-              className="fs-port-input"
-              style={{ width: 280, fontFamily: 'inherit' }}
-              value={currentStrategy}
-              onChange={e => void handleSelectZapretStrategy(e.target.value)}
-            >
-              {strategiesList.map(st => (
-                <option key={st} value={st}>
-                  {formatZapretStrategyLabel(st, testSummaries, false)}
-                </option>
-              ))}
-            </select>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className={`fs-btn fs-sort-btn${zapretStrategySortMode === 'test' ? ' fs-sort-btn--test' : ''}`}
+                onClick={() => void handleCycleZapretStrategySort()}
+                title="Переключить сортировку списка стратегий Zapret (По умолчанию / По алфавиту / По результатам тестов)"
+              >
+                <IconArrowsSort size={14} />
+                <span>{formatSortModeLabel(zapretStrategySortMode)}</span>
+              </button>
+              <select
+                className="fs-port-input"
+                style={{ width: 280, fontFamily: 'inherit' }}
+                value={currentStrategy}
+                onChange={e => void handleSelectZapretStrategy(e.target.value)}
+              >
+                {strategiesList.map(st => (
+                  <option key={st} value={st}>
+                    {formatZapretStrategyLabel(st, testSummaries, false)}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Встроенное тестирование стратегий Zapret */}
@@ -2343,11 +2493,20 @@ export default function ForkSettings() {
                   </span>
                 </div>
                 <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                  Подставляется вместо <code>{'{sni}'}</code> во все стратегии с Fake-пакетами (<code>[SNI]</code>). Добавленный домен сохраняется в список (можно удалить кнопкой <code>×</code>). Поддерживаются шаблоны ciadpi: <code>?</code>, <code>#</code>, <code>*</code>.
+                  Подставляется вместо <code>{'{sni}'}</code> во все стратегии с Fake-пакетами (<code>[SNI]</code>). На плашках показаны краткие результаты последнего теста для сравнения.
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`fs-btn fs-sort-btn${byedpiSniSortMode === 'test' ? ' fs-sort-btn--test' : ''}`}
+                  onClick={() => void handleCycleByeDPISniSort()}
+                  title="Переключить сортировку списка Fake SNI (По умолчанию / По алфавиту / По результатам тестов)"
+                >
+                  <IconArrowsSort size={14} />
+                  <span>{formatSortModeLabel(byedpiSniSortMode)}</span>
+                </button>
                 <input
                   type="text"
                   className="fs-text-input"
@@ -2374,6 +2533,16 @@ export default function ForkSettings() {
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {byedpiSniPresets.map(presetSni => {
                 const isActive = currentByeDPISni.toLowerCase() === presetSni.toLowerCase();
+                const sniSum = getByeDPISniSummary(presetSni, byedpiSniSummaries);
+                const hasSniTest = Boolean(sniSum && sniSum.totalChecks > 0);
+                const sniColor =
+                  !sniSum || sniSum.totalChecks <= 0
+                    ? undefined
+                    : sniSum.successRate >= 80
+                      ? '#10b981'
+                      : sniSum.successRate >= 50
+                        ? '#f59e0b'
+                        : '#ef4444';
                 return (
                   <div
                     key={presetSni}
@@ -2383,9 +2552,22 @@ export default function ForkSettings() {
                       type="button"
                       className="fs-sni-chip-btn"
                       onClick={() => void handleApplyByeDPISni(presetSni)}
-                      title={`Выбрать ${presetSni} в качестве текущего Fake SNI`}
+                      title={
+                        hasSniTest && sniSum
+                          ? `Выбрать ${presetSni} · Тест: ${sniSum.passedChecks}/${sniSum.totalChecks} (${sniSum.successRate}%)${
+                              sniSum.avgPingMs > 0 ? `, ср. пинг ${sniSum.avgPingMs} мс` : ''
+                            }`
+                          : `Выбрать ${presetSni} в качестве текущего Fake SNI`
+                      }
                     >
-                      {presetSni}
+                      {sniSum?.best ? '★ ' : ''}
+                      <span>{presetSni}</span>
+                      {hasSniTest && sniSum && (
+                        <span className="fs-sni-chip-metric" style={{ color: sniColor }}>
+                          ✓ {sniSum.passedChecks}/{sniSum.totalChecks}
+                          {sniSum.avgPingMs > 0 ? ` · ${sniSum.avgPingMs} мс` : ''}
+                        </span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -2434,22 +2616,33 @@ export default function ForkSettings() {
                   )}
                 </div>
                 <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                  Включает 60 адаптированных под Windows стратегий из romanvht/ByeByeDPI (proxytest_strategies.list) и конструктор собственных стратегий с сохранением в config.json.
+                  Включает 60 адаптированных под Windows стратегий из romanvht/ByeByeDPI и конструктор своих стратегий. Порядок сортировки и результаты тестов сохраняются в config.json.
                 </div>
               </div>
 
-              <select
-                className="fs-port-input"
-                style={{ width: 340, maxWidth: '100%', fontFamily: 'inherit' }}
-                value={currentByeDPIId}
-                onChange={e => void handleSelectByeDPIStrategy(e.target.value)}
-              >
-                {byedpiStrategiesList.map(st => (
-                  <option key={st.id} value={st.id}>
-                    {formatByeDPIStrategyLabel(st, byedpiSummaries)}
-                  </option>
-                ))}
-              </select>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className={`fs-btn fs-sort-btn${byedpiStrategySortMode === 'test' ? ' fs-sort-btn--test' : ''}`}
+                  onClick={() => void handleCycleByeDPIStrategySort()}
+                  title="Переключить сортировку списка стратегий ByeDPI (По умолчанию / По алфавиту / По результатам тестов)"
+                >
+                  <IconArrowsSort size={14} />
+                  <span>{formatSortModeLabel(byedpiStrategySortMode)}</span>
+                </button>
+                <select
+                  className="fs-port-input"
+                  style={{ width: 340, maxWidth: '100%', fontFamily: 'inherit' }}
+                  value={currentByeDPIId}
+                  onChange={e => void handleSelectByeDPIStrategy(e.target.value)}
+                >
+                  {byedpiStrategiesList.map(st => (
+                    <option key={st.id} value={st.id}>
+                      {formatByeDPIStrategyLabel(st, byedpiSummaries)}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <div

@@ -22,47 +22,290 @@ type byedpiTesterState struct {
 	cancel           context.CancelFunc
 	summaries        map[string]ZapretStrategySummary
 	reports          map[string]ZapretStrategyTestReport
+	sniSummaries     map[string]ByeDPISNITestResult
 	cachePath        string
 	reportsCachePath string
+	store            *Store
 }
 
 var byedpiTester = &byedpiTesterState{
-	summaries: make(map[string]ZapretStrategySummary),
-	reports:   make(map[string]ZapretStrategyTestReport),
+	summaries:    make(map[string]ZapretStrategySummary),
+	reports:      make(map[string]ZapretStrategyTestReport),
+	sniSummaries: make(map[string]ByeDPISNITestResult),
+}
+
+func cloneSNISummaryMap(src map[string]ByeDPISNITestResult) map[string]ByeDPISNITestResult {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]ByeDPISNITestResult, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func isBetterSNITestResult(cand, cur ByeDPISNITestResult) bool {
+	if cand.PassedChecks != cur.PassedChecks {
+		return cand.PassedChecks > cur.PassedChecks
+	}
+	if cand.SuccessRate != cur.SuccessRate {
+		return cand.SuccessRate > cur.SuccessRate
+	}
+	if cand.PassedChecks > 0 && cand.AvgPingMs > 0 {
+		if cur.AvgPingMs <= 0 || cand.AvgPingMs < cur.AvgPingMs {
+			return true
+		}
+	}
+	return false
+}
+
+func recomputeBestSNILocked(m map[string]ByeDPISNITestResult) {
+	bestKey := ""
+	var bestVal ByeDPISNITestResult
+
+	for k, s := range m {
+		s.Best = false
+		m[k] = s
+		if s.PassedChecks <= 0 {
+			continue
+		}
+		if bestKey == "" || isBetterSNITestResult(s, bestVal) {
+			bestKey = k
+			bestVal = s
+		}
+	}
+	if bestKey != "" {
+		s := m[bestKey]
+		s.Best = true
+		m[bestKey] = s
+	}
+}
+
+func seedSNISummariesFromReportsLocked(sniMap map[string]ByeDPISNITestResult, reports map[string]ZapretStrategyTestReport, summaries map[string]ZapretStrategySummary) bool {
+	seeded := false
+	for stratID, rep := range reports {
+		for _, sr := range rep.SNIResults {
+			sni := strings.TrimSpace(sr.SNI)
+			if sni == "" || sr.TotalChecks <= 0 {
+				continue
+			}
+			cand := sr
+			cand.SNI = sni
+			if cand.Strategy == "" {
+				cand.Strategy = stratID
+			}
+			if cand.TestedAt == "" {
+				cand.TestedAt = rep.Summary.TestedAt
+			}
+			prev, exists := sniMap[sni]
+			if !exists || isBetterSNITestResult(cand, prev) {
+				sniMap[sni] = cand
+				seeded = true
+			}
+		}
+		if len(rep.SNIResults) == 0 && strings.TrimSpace(rep.TestedSNI) != "" && rep.Summary.TotalChecks > 0 {
+			sni := strings.TrimSpace(rep.TestedSNI)
+			cand := ByeDPISNITestResult{
+				SNI:          sni,
+				PassedChecks: rep.Summary.PassedChecks,
+				TotalChecks:  rep.Summary.TotalChecks,
+				AvgPingMs:    rep.Summary.AvgPingMs,
+				SuccessRate:  rep.Summary.SuccessRate,
+				Strategy:     stratID,
+				TestedAt:     rep.Summary.TestedAt,
+			}
+			prev, exists := sniMap[sni]
+			if !exists || isBetterSNITestResult(cand, prev) {
+				sniMap[sni] = cand
+				seeded = true
+			}
+		}
+	}
+	for stratID, sm := range summaries {
+		sni := strings.TrimSpace(sm.TestedSNI)
+		if sni == "" || sm.TotalChecks <= 0 {
+			continue
+		}
+		cand := ByeDPISNITestResult{
+			SNI:          sni,
+			PassedChecks: sm.PassedChecks,
+			TotalChecks:  sm.TotalChecks,
+			AvgPingMs:    sm.AvgPingMs,
+			SuccessRate:  sm.SuccessRate,
+			Strategy:     stratID,
+			TestedAt:     sm.TestedAt,
+		}
+		prev, exists := sniMap[sni]
+		if !exists || isBetterSNITestResult(cand, prev) {
+			sniMap[sni] = cand
+			seeded = true
+		}
+	}
+	if seeded {
+		recomputeBestSNILocked(sniMap)
+	}
+	return seeded
+}
+
+func (bt *byedpiTesterState) initStore(store *Store) {
+	if store == nil {
+		return
+	}
+	bt.mu.Lock()
+	alreadyInit := bt.store == store && bt.cachePath != ""
+	if !alreadyInit {
+		bt.store = store
+	}
+	bt.mu.Unlock()
+	if alreadyInit {
+		return
+	}
+	bt.initCachePath(store.Dir())
 }
 
 func (bt *byedpiTesterState) initCachePath(configDir string) {
 	bt.mu.Lock()
-	defer bt.mu.Unlock()
 	if bt.cachePath != "" || configDir == "" {
+		bt.mu.Unlock()
 		return
 	}
 	bt.cachePath = filepath.Join(configDir, "byedpi_test_summaries.json")
 	bt.reportsCachePath = filepath.Join(configDir, "byedpi_test_reports.json")
-	if raw, err := os.ReadFile(bt.cachePath); err == nil {
+	store := bt.store
+	bt.mu.Unlock()
+
+	var cfgSummaries map[string]ZapretStrategySummary
+	var cfgReports map[string]ZapretStrategyTestReport
+	var cfgSNISummaries map[string]ByeDPISNITestResult
+	if store != nil {
+		s := store.LoadSettings()
+		if len(s.ByeDPITestSummaries) > 0 {
+			cfgSummaries = cloneStrategySummaryMap(s.ByeDPITestSummaries)
+		}
+		if len(s.ByeDPITestReports) > 0 {
+			cfgReports = cloneStrategyReportMap(s.ByeDPITestReports)
+		}
+		if len(s.ByeDPISNITestSummaries) > 0 {
+			cfgSNISummaries = cloneSNISummaryMap(s.ByeDPISNITestSummaries)
+		}
+	}
+
+	bt.mu.Lock()
+	migrated := false
+	if len(cfgSummaries) > 0 {
+		bt.summaries = cfgSummaries
+		recomputeBestStrategyLocked(bt.summaries)
+	} else if raw, err := os.ReadFile(bt.cachePath); err == nil {
 		var loaded map[string]ZapretStrategySummary
-		if json.Unmarshal(raw, &loaded) == nil && loaded != nil {
+		if json.Unmarshal(raw, &loaded) == nil && len(loaded) > 0 {
 			bt.summaries = loaded
 			recomputeBestStrategyLocked(bt.summaries)
+			migrated = true
 		}
 	}
-	if raw, err := os.ReadFile(bt.reportsCachePath); err == nil {
+
+	if len(cfgReports) > 0 {
+		bt.reports = cfgReports
+		syncReportSummariesLocked(bt.summaries, bt.reports)
+	} else if raw, err := os.ReadFile(bt.reportsCachePath); err == nil {
 		var loadedReports map[string]ZapretStrategyTestReport
-		if json.Unmarshal(raw, &loadedReports) == nil && loadedReports != nil {
+		if json.Unmarshal(raw, &loadedReports) == nil && len(loadedReports) > 0 {
 			bt.reports = loadedReports
+			if len(bt.summaries) == 0 {
+				bt.summaries = make(map[string]ZapretStrategySummary, len(loadedReports))
+				for k, r := range loadedReports {
+					bt.summaries[k] = r.Summary
+				}
+				recomputeBestStrategyLocked(bt.summaries)
+			}
 			syncReportSummariesLocked(bt.summaries, bt.reports)
+			migrated = true
 		}
 	}
+
+	if len(cfgSNISummaries) > 0 {
+		bt.sniSummaries = cfgSNISummaries
+		recomputeBestSNILocked(bt.sniSummaries)
+	} else {
+		if bt.sniSummaries == nil {
+			bt.sniSummaries = make(map[string]ByeDPISNITestResult)
+		}
+		if seedSNISummariesFromReportsLocked(bt.sniSummaries, bt.reports, bt.summaries) {
+			migrated = true
+		}
+	}
+
+	sumSnap := cloneStrategySummaryMap(bt.summaries)
+	repSnap := cloneStrategyReportMap(bt.reports)
+	sniSnap := cloneSNISummaryMap(bt.sniSummaries)
+	bt.mu.Unlock()
+
+	if migrated && store != nil {
+		_ = store.UpdateSettings(func(s *AppSettings) {
+			if len(sumSnap) > 0 {
+				s.ByeDPITestSummaries = sumSnap
+			}
+			if len(repSnap) > 0 {
+				s.ByeDPITestReports = repSnap
+			}
+			if len(sniSnap) > 0 {
+				s.ByeDPISNITestSummaries = sniSnap
+			}
+		})
+	}
+}
+
+func (bt *byedpiTesterState) persistToStore(sumSnap map[string]ZapretStrategySummary, repSnap map[string]ZapretStrategyTestReport, sniSnap map[string]ByeDPISNITestResult) {
+	bt.mu.Lock()
+	store := bt.store
+	bt.mu.Unlock()
+	if store == nil {
+		return
+	}
+	_ = store.UpdateSettings(func(s *AppSettings) {
+		if len(sumSnap) > 0 {
+			s.ByeDPITestSummaries = sumSnap
+		}
+		if len(repSnap) > 0 {
+			s.ByeDPITestReports = repSnap
+		}
+		if len(sniSnap) > 0 {
+			s.ByeDPISNITestSummaries = sniSnap
+		}
+	})
+}
+
+func (bt *byedpiTesterState) saveSNIResult(res ByeDPISNITestResult) {
+	sni := strings.TrimSpace(res.SNI)
+	if sni == "" || res.TotalChecks <= 0 {
+		return
+	}
+	res.SNI = sni
+	bt.mu.Lock()
+	if bt.sniSummaries == nil {
+		bt.sniSummaries = make(map[string]ByeDPISNITestResult)
+	}
+	bt.sniSummaries[sni] = res
+	recomputeBestSNILocked(bt.sniSummaries)
+	sumSnap := cloneStrategySummaryMap(bt.summaries)
+	repSnap := cloneStrategyReportMap(bt.reports)
+	sniSnap := cloneSNISummaryMap(bt.sniSummaries)
+	bt.mu.Unlock()
+
+	bt.persistToStore(sumSnap, repSnap, sniSnap)
 }
 
 func (bt *byedpiTesterState) saveReport(rep ZapretStrategyTestReport) ZapretStrategyTestReport {
 	bt.mu.Lock()
-	defer bt.mu.Unlock()
 	if bt.summaries == nil {
 		bt.summaries = make(map[string]ZapretStrategySummary)
 	}
 	if bt.reports == nil {
 		bt.reports = make(map[string]ZapretStrategyTestReport)
+	}
+	if bt.sniSummaries == nil {
+		bt.sniSummaries = make(map[string]ByeDPISNITestResult)
 	}
 	bt.summaries[rep.Summary.Strategy] = rep.Summary
 	recomputeBestStrategyLocked(bt.summaries)
@@ -82,6 +325,12 @@ func (bt *byedpiTesterState) saveReport(rep ZapretStrategyTestReport) ZapretStra
 			_ = os.WriteFile(bt.reportsCachePath, data, 0o644)
 		}
 	}
+	sumSnap := cloneStrategySummaryMap(bt.summaries)
+	repSnap := cloneStrategyReportMap(bt.reports)
+	sniSnap := cloneSNISummaryMap(bt.sniSummaries)
+	bt.mu.Unlock()
+
+	bt.persistToStore(sumSnap, repSnap, sniSnap)
 	return rep
 }
 
@@ -103,6 +352,16 @@ func (bt *byedpiTesterState) getReports() map[string]ZapretStrategyTestReport {
 		if sm, ok := bt.summaries[k]; ok {
 			v.Summary = sm
 		}
+		out[k] = v
+	}
+	return out
+}
+
+func (bt *byedpiTesterState) getSNISummaries() map[string]ByeDPISNITestResult {
+	bt.mu.Lock()
+	defer bt.mu.Unlock()
+	out := make(map[string]ByeDPISNITestResult, len(bt.sniSummaries))
+	for k, v := range bt.sniSummaries {
 		out[k] = v
 	}
 	return out
@@ -430,6 +689,7 @@ func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs 
 
 	s := app.store.LoadSettings()
 	snis := normalizeCandidateSNIs(s, candidateSNIs)
+	runBestBySNI := make(map[string]ByeDPISNITestResult)
 	var reports []ZapretStrategyTestReport
 	total := len(presets)
 	for i, preset := range presets {
@@ -468,13 +728,25 @@ func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs 
 				break
 			}
 
-			sniResults = append(sniResults, ByeDPISNITestResult{
+			sniRes := ByeDPISNITestResult{
 				SNI:          curSNI,
 				PassedChecks: rep.Summary.PassedChecks,
 				TotalChecks:  rep.Summary.TotalChecks,
 				AvgPingMs:    rep.Summary.AvgPingMs,
 				SuccessRate:  rep.Summary.SuccessRate,
-			})
+				Strategy:     preset.ID,
+				TestedAt:     rep.Summary.TestedAt,
+			}
+			sniResults = append(sniResults, sniRes)
+
+			if (preset.UsesSNI || forceSNI) && sniRes.TotalChecks > 0 {
+				sniKey := strings.ToLower(strings.TrimSpace(curSNI))
+				prevInRun, seenInRun := runBestBySNI[sniKey]
+				if !seenInRun || isBetterSNITestResult(sniRes, prevInRun) {
+					runBestBySNI[sniKey] = sniRes
+					byedpiTester.saveSNIResult(sniRes)
+				}
+			}
 
 			if sniIdx == 0 || isBetterByeDPIReport(rep, bestRep) {
 				bestRep = rep

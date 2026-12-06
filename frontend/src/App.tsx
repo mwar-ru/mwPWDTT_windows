@@ -73,31 +73,83 @@ function useUpdateChecker() {
     body: string;
     url: string;
     isCurrentVersion?: boolean;
+    isPostUpdate?: boolean;
   } | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    const check = () => {
+    let cancelled = false;
+    const appBridge = (window as unknown as {
+      go?: {
+        backend?: {
+          App?: {
+            GetPostUpdateNotice?: () => Promise<{
+              available: boolean;
+              version: string;
+              body: string;
+              url: string;
+            } | null>;
+            DismissPostUpdateNotice?: () => Promise<void>;
+          };
+        };
+      };
+    })?.go?.backend?.App;
+
+    const checkRemote = () => {
       CheckUpdate().then(info => {
+        if (cancelled) return;
         if (info.available && shouldNotifyUpdate(info.version)) {
-          setUpdateInfo({ version: info.version, body: info.body, url: info.url, isCurrentVersion: false });
+          setUpdateInfo(prev =>
+            prev?.isPostUpdate
+              ? prev
+              : { version: info.version, body: info.body, url: info.url, isCurrentVersion: false },
+          );
         }
       }).catch(() => {
-        timerRef.current = setTimeout(check, RETRY_MS);
+        if (!cancelled) {
+          timerRef.current = setTimeout(checkRemote, RETRY_MS);
+        }
       });
     };
-    check();
+
+    if (appBridge?.GetPostUpdateNotice) {
+      appBridge
+        .GetPostUpdateNotice()
+        .then(notice => {
+          if (cancelled) return;
+          if (notice && notice.version) {
+            setUpdateInfo({
+              version: notice.version,
+              body: notice.body || '',
+              url: notice.url || '',
+              isCurrentVersion: true,
+              isPostUpdate: true,
+            });
+            void appBridge.DismissPostUpdateNotice?.();
+          } else {
+            checkRemote();
+          }
+        })
+        .catch(() => {
+          checkRemote();
+        });
+    } else {
+      checkRemote();
+    }
+
     const onShowUpdate = (e: Event) => {
       const detail = (e as CustomEvent<{
         version: string;
         body: string;
         url: string;
         isCurrentVersion?: boolean;
+        isPostUpdate?: boolean;
       }>).detail;
       if (detail?.version) setUpdateInfo(detail);
     };
     window.addEventListener('mwpwdtt:show-update', onShowUpdate);
     return () => {
+      cancelled = true;
       if (timerRef.current) clearTimeout(timerRef.current);
       window.removeEventListener('mwpwdtt:show-update', onShowUpdate);
     };
@@ -356,6 +408,7 @@ export default function App() {
           body={updateInfo.body}
           url={updateInfo.url}
           isCurrentVersion={updateInfo.isCurrentVersion}
+          isPostUpdate={updateInfo.isPostUpdate}
           onClose={closeUpdate}
         />
       )}

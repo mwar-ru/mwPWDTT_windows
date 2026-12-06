@@ -25,6 +25,19 @@ var (
 	updateAPIRateLimitEnd time.Time
 )
 
+const DefaultCurrentReleaseNotes = `# mwPWDTT_windows v1.6.0-st.26
+
+## Что нового в v1.6.0-st.26
+- **Автооткрытие окна и описания обновления после установки**: после установки обновления программа автоматически открывается в развёрнутом окне (даже если включён «Запуск свёрнутым в трей») и сразу показывает модальное окно с описанием установленного обновления.
+- **Краткие результаты тестов в списке Fake SNI**: в настройках ByeDPI прямо на плашках SNI отображаются краткие итоги последнего тестирования (` + "`" + `✓ X/Y · Z мс` + "`" + ` и ` + "`" + `★` + "`" + ` для лучшего SNI), чтобы можно было быстро сравнить домены между собой.
+- **Кнопка сортировки для SNI и стратегий (ByeDPI и Zapret)**: в блоке Fake SNI, списке стратегий ByeDPI и списке стратегий Zapret добавлена кнопка переключения сортировки:
+  - *По результатам тестов* (от лучших к худшим — выбирается **по умолчанию**, если проводились тесты);
+  - *По умолчанию* (исходный порядок пресетов);
+  - *По алфавиту* (по возрастанию А–Я / A–Z).
+- **Единый порядок во всех списках выбора**: порядок стратегий в выпадающих списках на главном экране подключения и в настройках полностью синхронизирован с выбранной сортировкой.
+- **Облачное хранение сортировки и результатов тестов в ` + "`" + `config.json` + "`" + `**: выбранные режимы сортировки и последние результаты тестов стратегий и SNI (Zapret и ByeDPI) сохраняются непосредственно в ` + "`" + `config.json` + "`" + ` для удобной облачной синхронизации.`
+
+
 type UpdateInfo struct {
 	Available    bool   `json:"available"`
 	Version      string `json:"version"`
@@ -294,13 +307,8 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 	body := strings.TrimSpace(release.Body)
 	if !newer {
 		// Current version is already up-to-date: return its release notes and reinstall asset URLs.
-		if body == "" && current != "" {
-			for _, phys := range []bool{false, true} {
-				if fetched := fetchReleaseNotesForTag("v"+current, phys); fetched != "" {
-					body = fetched
-					break
-				}
-			}
+		if body == "" {
+			body = ResolveCurrentReleaseNotes(current)
 		}
 		return &UpdateInfo{
 			Available:    false,
@@ -320,6 +328,20 @@ func CheckUpdate(currentVersion string) (*UpdateInfo, error) {
 		ChecksumsURL: checksumsURL,
 		AssetName:    assetName,
 	}, nil
+}
+
+// ResolveCurrentReleaseNotes fetches RELEASE_NOTES.md for the given version tag from GitHub,
+// falling back to DefaultCurrentReleaseNotes when offline or before tag release notes propagate.
+func ResolveCurrentReleaseNotes(currentVersion string) string {
+	current := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
+	if current != "" {
+		for _, phys := range []bool{false, true} {
+			if fetched := fetchReleaseNotesForTag("v"+current, phys); fetched != "" {
+				return fetched
+			}
+		}
+	}
+	return DefaultCurrentReleaseNotes
 }
 
 func isNewer(a, b string) bool {

@@ -86,9 +86,9 @@ func setAutoStartWindows(v bool) error {
 	if err != nil {
 		return err
 	}
-	
+
 	taskName := "PWDTT_AutoStart"
-	
+
 	if !v {
 		// Remove scheduled task
 		cmd := exec.Command("schtasks", "/delete", "/tn", taskName, "/f")
@@ -99,7 +99,7 @@ func setAutoStartWindows(v bool) error {
 		}
 		return nil
 	}
-	
+
 	// Create scheduled task to run on user logon with highest privileges (admin)
 	// This prevents the UAC prompt on every system startup.
 	cmd := exec.Command("schtasks", "/create", "/tn", taskName, "/tr", fmt.Sprintf("\"%s\"", exe), "/sc", "onlogon", "/rl", "HIGHEST", "/f")

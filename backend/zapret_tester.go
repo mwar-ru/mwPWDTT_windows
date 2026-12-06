@@ -254,6 +254,7 @@ type zapretTesterState struct {
 	reports          map[string]ZapretStrategyTestReport
 	cachePath        string
 	reportsCachePath string
+	store            *Store
 }
 
 var zapretTester = &zapretTesterState{
@@ -261,27 +262,112 @@ var zapretTester = &zapretTesterState{
 	reports:   make(map[string]ZapretStrategyTestReport),
 }
 
+func cloneStrategySummaryMap(src map[string]ZapretStrategySummary) map[string]ZapretStrategySummary {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]ZapretStrategySummary, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneStrategyReportMap(src map[string]ZapretStrategyTestReport) map[string]ZapretStrategyTestReport {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]ZapretStrategyTestReport, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (zt *zapretTesterState) initStore(store *Store) {
+	if store == nil {
+		return
+	}
+	zt.mu.Lock()
+	alreadyInit := zt.store == store && zt.cachePath != ""
+	if !alreadyInit {
+		zt.store = store
+	}
+	zt.mu.Unlock()
+	if alreadyInit {
+		return
+	}
+	zt.initCachePath(store.Dir())
+}
+
 func (zt *zapretTesterState) initCachePath(configDir string) {
 	zt.mu.Lock()
-	defer zt.mu.Unlock()
 	if zt.cachePath != "" || configDir == "" {
+		zt.mu.Unlock()
 		return
 	}
 	zt.cachePath = filepath.Join(configDir, "zapret_test_summaries.json")
 	zt.reportsCachePath = filepath.Join(configDir, "zapret_test_reports.json")
-	if raw, err := os.ReadFile(zt.cachePath); err == nil {
-		var loaded map[string]ZapretStrategySummary
-		if json.Unmarshal(raw, &loaded) == nil && loaded != nil {
-			zt.summaries = loaded
-			recomputeBestStrategyLocked(zt.summaries)
+	store := zt.store
+	zt.mu.Unlock()
+
+	var cfgSummaries map[string]ZapretStrategySummary
+	var cfgReports map[string]ZapretStrategyTestReport
+	if store != nil {
+		s := store.LoadSettings()
+		if len(s.ZapretTestSummaries) > 0 {
+			cfgSummaries = cloneStrategySummaryMap(s.ZapretTestSummaries)
+		}
+		if len(s.ZapretTestReports) > 0 {
+			cfgReports = cloneStrategyReportMap(s.ZapretTestReports)
 		}
 	}
-	if raw, err := os.ReadFile(zt.reportsCachePath); err == nil {
-		var loadedReports map[string]ZapretStrategyTestReport
-		if json.Unmarshal(raw, &loadedReports) == nil && loadedReports != nil {
-			zt.reports = loadedReports
-			syncReportSummariesLocked(zt.summaries, zt.reports)
+
+	zt.mu.Lock()
+	migratedFromLegacy := false
+	if len(cfgSummaries) > 0 {
+		zt.summaries = cfgSummaries
+		recomputeBestStrategyLocked(zt.summaries)
+	} else if raw, err := os.ReadFile(zt.cachePath); err == nil {
+		var loaded map[string]ZapretStrategySummary
+		if json.Unmarshal(raw, &loaded) == nil && len(loaded) > 0 {
+			zt.summaries = loaded
+			recomputeBestStrategyLocked(zt.summaries)
+			migratedFromLegacy = true
 		}
+	}
+
+	if len(cfgReports) > 0 {
+		zt.reports = cfgReports
+		syncReportSummariesLocked(zt.summaries, zt.reports)
+	} else if raw, err := os.ReadFile(zt.reportsCachePath); err == nil {
+		var loadedReports map[string]ZapretStrategyTestReport
+		if json.Unmarshal(raw, &loadedReports) == nil && len(loadedReports) > 0 {
+			zt.reports = loadedReports
+			if len(zt.summaries) == 0 {
+				zt.summaries = make(map[string]ZapretStrategySummary, len(loadedReports))
+				for k, r := range loadedReports {
+					zt.summaries[k] = r.Summary
+				}
+				recomputeBestStrategyLocked(zt.summaries)
+			}
+			syncReportSummariesLocked(zt.summaries, zt.reports)
+			migratedFromLegacy = true
+		}
+	}
+	sumSnap := cloneStrategySummaryMap(zt.summaries)
+	repSnap := cloneStrategyReportMap(zt.reports)
+	zt.mu.Unlock()
+
+	if migratedFromLegacy && store != nil {
+		_ = store.UpdateSettings(func(s *AppSettings) {
+			if len(sumSnap) > 0 {
+				s.ZapretTestSummaries = sumSnap
+			}
+			if len(repSnap) > 0 {
+				s.ZapretTestReports = repSnap
+			}
+		})
 	}
 }
 
@@ -322,9 +408,25 @@ func recomputeBestStrategyLocked(m map[string]ZapretStrategySummary) {
 	}
 }
 
+func (zt *zapretTesterState) persistToStore(sumSnap map[string]ZapretStrategySummary, repSnap map[string]ZapretStrategyTestReport) {
+	zt.mu.Lock()
+	store := zt.store
+	zt.mu.Unlock()
+	if store == nil {
+		return
+	}
+	_ = store.UpdateSettings(func(s *AppSettings) {
+		if len(sumSnap) > 0 {
+			s.ZapretTestSummaries = sumSnap
+		}
+		if len(repSnap) > 0 {
+			s.ZapretTestReports = repSnap
+		}
+	})
+}
+
 func (zt *zapretTesterState) saveReport(rep ZapretStrategyTestReport) ZapretStrategyTestReport {
 	zt.mu.Lock()
-	defer zt.mu.Unlock()
 	if zt.summaries == nil {
 		zt.summaries = make(map[string]ZapretStrategySummary)
 	}
@@ -349,12 +451,16 @@ func (zt *zapretTesterState) saveReport(rep ZapretStrategyTestReport) ZapretStra
 			_ = os.WriteFile(zt.reportsCachePath, data, 0o644)
 		}
 	}
+	sumSnap := cloneStrategySummaryMap(zt.summaries)
+	repSnap := cloneStrategyReportMap(zt.reports)
+	zt.mu.Unlock()
+
+	zt.persistToStore(sumSnap, repSnap)
 	return rep
 }
 
 func (zt *zapretTesterState) saveSummary(s ZapretStrategySummary) {
 	zt.mu.Lock()
-	defer zt.mu.Unlock()
 	if zt.summaries == nil {
 		zt.summaries = make(map[string]ZapretStrategySummary)
 	}
@@ -366,6 +472,11 @@ func (zt *zapretTesterState) saveSummary(s ZapretStrategySummary) {
 			_ = os.WriteFile(zt.cachePath, data, 0o644)
 		}
 	}
+	sumSnap := cloneStrategySummaryMap(zt.summaries)
+	repSnap := cloneStrategyReportMap(zt.reports)
+	zt.mu.Unlock()
+
+	zt.persistToStore(sumSnap, repSnap)
 }
 
 func (zt *zapretTesterState) getSummaries() map[string]ZapretStrategySummary {

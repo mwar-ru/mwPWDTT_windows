@@ -31,6 +31,7 @@ type ZapretInfo struct {
 	WinwsPath          string   `json:"winwsPath"`
 	Strategies         []string `json:"strategies"`
 	Selected           string   `json:"selected"`
+	StrategySort       string   `json:"strategySort,omitempty"`
 	InstalledVersion   string   `json:"installedVersion"`
 	RecommendedVersion string   `json:"recommendedVersion"`
 	LatestVersion      string   `json:"latestVersion,omitempty"`
@@ -63,6 +64,8 @@ type ByeDPISNITestResult struct {
 	TotalChecks  int    `json:"totalChecks"`
 	AvgPingMs    int    `json:"avgPingMs"`
 	SuccessRate  int    `json:"successRate"`
+	Strategy     string `json:"strategy,omitempty"`
+	TestedAt     string `json:"testedAt,omitempty"`
 	Best         bool   `json:"best,omitempty"`
 }
 
@@ -77,24 +80,27 @@ type ByeDPISyncResult struct {
 
 // ByeDPIInfo — состояние папки ByeDPI (ciadpi.exe), версий, списка стратегий и SNI.
 type ByeDPIInfo struct {
-	ResolvedDir        string                 `json:"resolvedDir"`
-	CustomDir          string                 `json:"customDir"`
-	Found              bool                   `json:"found"`
-	CiadpiPath         string                 `json:"ciadpiPath"`
-	Strategies         []ByeDPIStrategyPreset `json:"strategies"`
-	Selected           string                 `json:"selected"`
-	SelectedName       string                 `json:"selectedName"`
-	SelectedArgs       string                 `json:"selectedArgs"`
-	EffectiveArgs      string                 `json:"effectiveArgs"`
-	SNI                string                 `json:"sni"`
-	SNIPresets         []string               `json:"sniPresets"`
-	SystemProxy        bool                   `json:"systemProxy"`
-	InstalledVersion   string                 `json:"installedVersion"`
-	RecommendedVersion string                 `json:"recommendedVersion"`
-	LatestVersion      string                 `json:"latestVersion,omitempty"`
-	UpdateAvailable    bool                   `json:"updateAvailable"`
-	UpdateError        string                 `json:"updateError,omitempty"`
-	ReleasesURL        string                 `json:"releasesUrl,omitempty"`
+	ResolvedDir        string                         `json:"resolvedDir"`
+	CustomDir          string                         `json:"customDir"`
+	Found              bool                           `json:"found"`
+	CiadpiPath         string                         `json:"ciadpiPath"`
+	Strategies         []ByeDPIStrategyPreset         `json:"strategies"`
+	Selected           string                         `json:"selected"`
+	SelectedName       string                         `json:"selectedName"`
+	SelectedArgs       string                         `json:"selectedArgs"`
+	EffectiveArgs      string                         `json:"effectiveArgs"`
+	SNI                string                         `json:"sni"`
+	SNIPresets         []string                       `json:"sniPresets"`
+	StrategySort       string                         `json:"strategySort,omitempty"`
+	SNISort            string                         `json:"sniSort,omitempty"`
+	SNITestSummaries   map[string]ByeDPISNITestResult `json:"sniTestSummaries,omitempty"`
+	SystemProxy        bool                           `json:"systemProxy"`
+	InstalledVersion   string                         `json:"installedVersion"`
+	RecommendedVersion string                         `json:"recommendedVersion"`
+	LatestVersion      string                         `json:"latestVersion,omitempty"`
+	UpdateAvailable    bool                           `json:"updateAvailable"`
+	UpdateError        string                         `json:"updateError,omitempty"`
+	ReleasesURL        string                         `json:"releasesUrl,omitempty"`
 }
 
 // ZapretTargetCheckResult — результат проверки одной цели при тестировании стратегии Zapret / ByeDPI.
@@ -164,26 +170,37 @@ type ProfileData struct {
 
 // AppSettings — настройки приложения, хранятся в ~/.config/pwdtt/config.json.
 type AppSettings struct {
-	AutoStart              bool                   `json:"autoStart"`                        // автозапуск при старте системы
-	ObfsMode               string                 `json:"obfsMode"`                         // audio/video
-	ObfsAccepted           bool                   `json:"obfsAccepted"`                     // пользователь принял предупреждение об обфускации
-	TurnTCP                bool                   `json:"turnTcp"`                          // использовать TCP транспорт
-	ProxyMode              bool                   `json:"proxyMode,omitempty"`              // локальный SOCKS5-прокси (для mihomo)
-	ProxyPort              int                    `json:"proxyPort,omitempty"`              // порт SOCKS5
-	StartMinimized         bool                   `json:"startMinimized,omitempty"`         // запускать свёрнутым в трей
-	ZapretDir              string                 `json:"zapretDir,omitempty"`              // кастомный путь к папке zapret
-	ZapretStrategy         string                 `json:"zapretStrategy,omitempty"`         // выбранная .bat стратегия zapret
-	ByeDPIDir              string                 `json:"byedpiDir,omitempty"`              // кастомный путь к папке byedpi (ciadpi.exe)
-	ByeDPIStrategy         string                 `json:"byedpiStrategy,omitempty"`         // ID выбранной стратегии ByeDPI
-	ByeDPISNI              string                 `json:"byedpiSni,omitempty"`              // выбранный SNI для {sni} в ByeDPI
-	ByeDPICustomSNIs       []string               `json:"byedpiCustomSnis,omitempty"`       // добавленные пользователем и синхронизированные SNI
-	ByeDPIRemovedSNIs      []string               `json:"byedpiRemovedSnis,omitempty"`      // скрытые/удалённые из списка дефолтные SNI
-	ByeDPICustomStrategies []ByeDPICustomStrategy `json:"byedpiCustomStrategies,omitempty"` // пользовательские стратегии ByeDPI
-	ByeDPISyncedStrategies []ByeDPICustomStrategy `json:"byedpiSyncedStrategies,omitempty"` // синхронизированные из ByeByeDPI новые стратегии
-	ByeDPISystemProxy      *bool                  `json:"byedpiSystemProxy,omitempty"`      // системный прокси Windows в обычном режиме (по умолчанию true)
-	WindowWidth            int                    `json:"windowWidth,omitempty"`            // сохранённая ширина окна
-	WindowHeight           int                    `json:"windowHeight,omitempty"`           // сохранённая высота окна
-	WindowMaximised        bool                   `json:"windowMaximised,omitempty"`        // было ли окно развёрнуто на весь экран
+	AutoStart              bool                                `json:"autoStart"`                        // автозапуск при старте системы
+	ObfsMode               string                              `json:"obfsMode"`                         // audio/video
+	ObfsAccepted           bool                                `json:"obfsAccepted"`                     // пользователь принял предупреждение об обфускации
+	TurnTCP                bool                                `json:"turnTcp"`                          // использовать TCP транспорт
+	ProxyMode              bool                                `json:"proxyMode,omitempty"`              // локальный SOCKS5-прокси (для mihomo)
+	ProxyPort              int                                 `json:"proxyPort,omitempty"`              // порт SOCKS5
+	StartMinimized         bool                                `json:"startMinimized,omitempty"`         // запускать свёрнутым в трей
+	ZapretDir              string                              `json:"zapretDir,omitempty"`              // кастомный путь к папке zapret
+	ZapretStrategy         string                              `json:"zapretStrategy,omitempty"`         // выбранная .bat стратегия zapret
+	ZapretStrategySort     string                              `json:"zapretStrategySort,omitempty"`     // сортировка стратегий Zapret: default | alpha | test
+	ZapretTestSummaries    map[string]ZapretStrategySummary    `json:"zapretTestSummaries,omitempty"`    // последние сводки тестов стратегий Zapret
+	ZapretTestReports      map[string]ZapretStrategyTestReport `json:"zapretTestReports,omitempty"`      // полные отчёты последних тестов стратегий Zapret
+	ByeDPIDir              string                              `json:"byedpiDir,omitempty"`              // кастомный путь к папке byedpi (ciadpi.exe)
+	ByeDPIStrategy         string                              `json:"byedpiStrategy,omitempty"`         // ID выбранной стратегии ByeDPI
+	ByeDPIStrategySort     string                              `json:"byedpiStrategySort,omitempty"`     // сортировка стратегий ByeDPI: default | alpha | test
+	ByeDPISNI              string                              `json:"byedpiSni,omitempty"`              // выбранный SNI для {sni} в ByeDPI
+	ByeDPISNISort          string                              `json:"byedpiSniSort,omitempty"`          // сортировка списка SNI: default | alpha | test
+	ByeDPICustomSNIs       []string                            `json:"byedpiCustomSnis,omitempty"`       // добавленные пользователем и синхронизированные SNI
+	ByeDPIRemovedSNIs      []string                            `json:"byedpiRemovedSnis,omitempty"`      // скрытые/удалённые из списка дефолтные SNI
+	ByeDPICustomStrategies []ByeDPICustomStrategy              `json:"byedpiCustomStrategies,omitempty"` // пользовательские стратегии ByeDPI
+	ByeDPISyncedStrategies []ByeDPICustomStrategy              `json:"byedpiSyncedStrategies,omitempty"` // синхронизированные из ByeByeDPI новые стратегии
+	ByeDPISystemProxy      *bool                               `json:"byedpiSystemProxy,omitempty"`      // системный прокси Windows в обычном режиме (по умолчанию true)
+	ByeDPITestSummaries    map[string]ZapretStrategySummary    `json:"byedpiTestSummaries,omitempty"`    // последние сводки тестов стратегий ByeDPI
+	ByeDPITestReports      map[string]ZapretStrategyTestReport `json:"byedpiTestReports,omitempty"`      // полные отчёты последних тестов стратегий ByeDPI
+	ByeDPISNITestSummaries map[string]ByeDPISNITestResult      `json:"byedpiSniTestSummaries,omitempty"` // последние результаты тестов по доменам Fake SNI
+	WindowWidth            int                                 `json:"windowWidth,omitempty"`            // сохранённая ширина окна
+	WindowHeight           int                                 `json:"windowHeight,omitempty"`           // сохранённая высота окна
+	WindowMaximised        bool                                `json:"windowMaximised,omitempty"`        // было ли окно развёрнуто на весь экран
+	LastRunningVersion     string                              `json:"lastRunningVersion,omitempty"`     // последняя запущенная версия для детекта обновления
+	PostUpdateShowNotes    bool                                `json:"postUpdateShowNotes,omitempty"`    // показать окно описания после автообновления
+	PostUpdateNotesBody    string                              `json:"postUpdateNotesBody,omitempty"`    // кэшированный текст описания обновления
 }
 
 // TrayState — актуальное состояние приложения для синхронизации контекстного меню трея.

@@ -403,6 +403,9 @@ func main() {
 		},
 		OnDomReady: func(ctx context.Context) {
 			markDomReady()
+			if app.IsPostUpdateLaunch() {
+				requestShowMainWindow("")
+			}
 		},
 		OnBeforeClose: func(ctx context.Context) (prevent bool) {
 			sampleAndMaybeSaveWindowState(ctx, app, true)

@@ -708,6 +708,12 @@ func DiscoverByeDPI(s AppSettings) ByeDPIInfo {
 	sni := normalizeByeDPISNI(s.ByeDPISNI)
 	effectiveTokens := SanitizeByeDPIArgsForWindows(chosen.Args, sni)
 
+	sniSummaries := byedpiTester.getSNISummaries()
+	if len(sniSummaries) == 0 && len(s.ByeDPISNITestSummaries) > 0 {
+		sniSummaries = cloneSNISummaryMap(s.ByeDPISNITestSummaries)
+		recomputeBestSNILocked(sniSummaries)
+	}
+
 	info := ByeDPIInfo{
 		CustomDir:          customDir,
 		Strategies:         strategies,
@@ -717,6 +723,9 @@ func DiscoverByeDPI(s AppSettings) ByeDPIInfo {
 		EffectiveArgs:      strings.Join(effectiveTokens, " "),
 		SNI:                sni,
 		SNIPresets:         sniPresets,
+		StrategySort:       strings.TrimSpace(s.ByeDPIStrategySort),
+		SNISort:            strings.TrimSpace(s.ByeDPISNISort),
+		SNITestSummaries:   sniSummaries,
 		SystemProxy:        resolveByeDPISystemProxySetting(s),
 		RecommendedVersion: RecommendedByeDPIVersion,
 		ReleasesURL:        ByeDPIReleasesPageURL,

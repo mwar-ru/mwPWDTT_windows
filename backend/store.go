@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -25,6 +26,7 @@ const maxProfileNameRunes = 100
 //	~/.config/pwdtt/servers/<name>.json — ProfileData (серверы)
 //	~/.config/pwdtt/logs/*.log          — логи сессий
 type Store struct {
+	mu      sync.Mutex
 	baseDir string // ~/.config/pwdtt
 }
 
@@ -48,10 +50,7 @@ func (s *Store) Dir() string {
 // SETTINGS — настройки приложения
 // ═══════════════════════════════════════════════════
 
-// LoadSettings загружает настройки из config.json.
-// Если файла нет — возвращает дефолтные настройки.
-// Если obfsAccepted = false — obfsMode принудительно 'audio'.
-func (s *Store) LoadSettings() AppSettings {
+func (s *Store) loadSettingsUnlocked() AppSettings {
 	defaults := AppSettings{AutoStart: true, ObfsMode: "audio", ObfsAccepted: false}
 	data, err := os.ReadFile(filepath.Join(s.baseDir, "config.json"))
 	if err != nil {
@@ -67,13 +66,46 @@ func (s *Store) LoadSettings() AppSettings {
 	return settings
 }
 
-// SaveSettings сохраняет настройки в config.json (атомарно).
-func (s *Store) SaveSettings(settings AppSettings) error {
+func (s *Store) saveSettingsUnlocked(settings AppSettings) error {
 	data, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
 		return err
 	}
 	return atomicWrite(filepath.Join(s.baseDir, "config.json"), data)
+}
+
+// LoadSettings загружает настройки из config.json.
+// Если файла нет — возвращает дефолтные настройки.
+// Если obfsAccepted = false — obfsMode принудительно 'audio'.
+func (s *Store) LoadSettings() AppSettings {
+	if s == nil {
+		return AppSettings{AutoStart: true, ObfsMode: "audio", ObfsAccepted: false}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadSettingsUnlocked()
+}
+
+// SaveSettings сохраняет настройки в config.json (атомарно).
+func (s *Store) SaveSettings(settings AppSettings) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveSettingsUnlocked(settings)
+}
+
+// UpdateSettings атомарно читает config.json, вызывает fn(&settings) и сохраняет изменения.
+func (s *Store) UpdateSettings(fn func(*AppSettings)) error {
+	if s == nil || fn == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.loadSettingsUnlocked()
+	fn(&cur)
+	return s.saveSettingsUnlocked(cur)
 }
 
 // ═══════════════════════════════════════════════════
@@ -249,13 +281,22 @@ func configDir() string {
 	return filepath.Join(base, "pwdtt")
 }
 
-// atomicWrite записывает файл атомарно: tmp → rename.
+// atomicWrite записывает файл атомарно: tmp → rename (с повтором при временной блокировке облачной синхронизацией).
 func atomicWrite(path string, data []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(tmp, path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(35 * time.Millisecond)
+	}
+	return lastErr
 }
 
 // NewTestStore создаёт Store с временной директорией (для тестов).

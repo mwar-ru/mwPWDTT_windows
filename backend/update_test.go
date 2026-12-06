@@ -142,3 +142,76 @@ func TestCheckUpdateReturnsCurrentVersionNotesAndReinstallAssets(t *testing.T) {
 		t.Fatalf("expected reinstall asset metadata, got %+v", info)
 	}
 }
+
+func TestPostUpdateLaunchForcesVisibleWindowAndReturnsNotice(t *testing.T) {
+	tmpDir := t.TempDir()
+	st := &Store{dir: tmpDir}
+	_ = st.SaveSettings(AppSettings{
+		StartMinimized:      true,
+		LastRunningVersion:  "1.6.0-st.25",
+		PostUpdateShowNotes: true,
+		PostUpdateNotesBody: "## Что нового в v1.6.0-st.26",
+	})
+
+	app := &App{store: st}
+	if app.ShouldStartHidden() {
+		t.Fatalf("expected ShouldStartHidden() == false on post-update launch even when StartMinimized is true")
+	}
+	notice := app.GetPostUpdateNotice()
+	if notice == nil || notice.Version != Version || notice.Body != "## Что нового в v1.6.0-st.26" {
+		t.Fatalf("unexpected post-update notice: %+v", notice)
+	}
+	app.DismissPostUpdateNotice()
+	if app.GetPostUpdateNotice() != nil {
+		t.Fatalf("expected nil notice after DismissPostUpdateNotice()")
+	}
+
+	reloaded := st.LoadSettings()
+	if reloaded.PostUpdateShowNotes || reloaded.LastRunningVersion != Version {
+		t.Fatalf("expected config.json to clear PostUpdateShowNotes and update LastRunningVersion, got %+v", reloaded)
+	}
+}
+
+func TestTesterPersistsSummariesAndSNIResultsInConfigJSON(t *testing.T) {
+	tmpDir := t.TempDir()
+	st := &Store{dir: tmpDir}
+
+	bt := &byedpiTesterState{}
+	bt.initStore(st)
+	bt.saveSNIResult(ByeDPISNITestResult{
+		SNI:          "ya.ru",
+		PassedChecks: 16,
+		TotalChecks:  16,
+		AvgPingMs:    38,
+		SuccessRate:  100,
+		Strategy:     "bbdpi_05",
+	})
+	bt.saveSNIResult(ByeDPISNITestResult{
+		SNI:          "vk.com",
+		PassedChecks: 12,
+		TotalChecks:  16,
+		AvgPingMs:    55,
+		SuccessRate:  75,
+		Strategy:     "bbdpi_05",
+	})
+	bt.saveSummary(ZapretStrategySummary{
+		Strategy:     "bbdpi_05",
+		PassedChecks: 16,
+		TotalChecks:  16,
+		AvgPingMs:    38,
+		SuccessRate:  100,
+		TestedSNI:    "ya.ru",
+	})
+
+	cfg := st.LoadSettings()
+	if len(cfg.ByeDPISNITestSummaries) != 2 {
+		t.Fatalf("expected 2 SNI summaries in config.json, got %d", len(cfg.ByeDPISNITestSummaries))
+	}
+	if !cfg.ByeDPISNITestSummaries["ya.ru"].Best {
+		t.Fatalf("expected ya.ru to be marked Best in config.json")
+	}
+	if cfg.ByeDPITestSummaries["bbdpi_05"].PassedChecks != 16 {
+		t.Fatalf("expected bbdpi_05 summary persisted in config.json")
+	}
+}
+

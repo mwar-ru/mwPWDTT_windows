@@ -30,7 +30,11 @@ import {
   ZAPRET_SERVER_ID,
   formatByeDPIStrategyLabel,
   formatZapretStrategyLabel,
+  hasAnyTestResults,
+  resolveEffectiveSortMode,
+  sortByeDPIStrategiesByMode,
   sortZapretStrategies,
+  sortZapretStrategiesByMode,
 } from '../lib/types';
 import { Connect as WailsConnect, Disconnect as WailsDisconnect, ListProfiles } from '../../wailsjs/go/backend/App';
 import shapeLight from '../assets/shape-light.png';
@@ -406,6 +410,9 @@ export default function Connect() {
   const [zapretStrategies, setZapretStrategies] = useState<string[]>(DEFAULT_ZAPRET_STRATEGIES);
   const [zapretFound, setZapretFound] = useState<boolean>(false);
   const [zapretSummaries, setZapretSummaries] = useState<Record<string, ZapretStrategySummary>>({});
+  const [zapretSortRaw, setZapretSortRaw] = useState<string | undefined>(
+    () => settingsStore.get().zapretStrategySort,
+  );
 
   const [byedpiStrategy, setByeDPIStrategy] = useState<string>(
     () => settingsStore.get().byedpiStrategy || 'win_default',
@@ -416,6 +423,19 @@ export default function Connect() {
     () => settingsStore.get().byedpiSni || 'www.google.com',
   );
   const [byedpiSummaries, setByeDPISummaries] = useState<Record<string, ZapretStrategySummary>>({});
+  const [byedpiSortRaw, setByeDPISortRaw] = useState<string | undefined>(
+    () => settingsStore.get().byedpiStrategySort,
+  );
+
+  const sortedZapretStrategies = useMemo(() => {
+    const mode = resolveEffectiveSortMode(zapretSortRaw, hasAnyTestResults(zapretSummaries));
+    return sortZapretStrategiesByMode(zapretStrategies, mode, zapretSummaries);
+  }, [zapretStrategies, zapretSortRaw, zapretSummaries]);
+
+  const sortedByeDPIStrategies = useMemo(() => {
+    const mode = resolveEffectiveSortMode(byedpiSortRaw, hasAnyTestResults(byedpiSummaries));
+    return sortByeDPIStrategiesByMode(byedpiStrategies, mode, byedpiSummaries);
+  }, [byedpiStrategies, byedpiSortRaw, byedpiSummaries]);
 
   const currentByeDPIPreset = useMemo(
     () => byedpiStrategies.find(st => st.id === byedpiStrategy) ?? byedpiStrategies[0],
@@ -451,10 +471,13 @@ export default function Connect() {
         const info = await ext.GetZapretInfo();
         setZapretFound(!!info.found);
         if (Array.isArray(info.strategies) && info.strategies.length > 0) {
-          setZapretStrategies(sortZapretStrategies(info.strategies));
+          setZapretStrategies(info.strategies);
         }
         if (info.selected) {
           setZapretStrategy(info.selected);
+        }
+        if (info.strategySort) {
+          setZapretSortRaw(info.strategySort);
         }
       }
       if (ext?.GetZapretTestSummaries) {
@@ -472,6 +495,9 @@ export default function Connect() {
         }
         if (bInfo.sni) {
           setByeDPISni(bInfo.sni);
+        }
+        if (bInfo.strategySort) {
+          setByeDPISortRaw(bInfo.strategySort);
         }
       }
       if (ext?.GetByeDPITestSummaries) {
@@ -842,7 +868,9 @@ export default function Connect() {
       setProxyMode(!!s.proxyMode);
       setProxyPort(s.proxyPort || 10808);
       if (s.zapretStrategy) setZapretStrategy(s.zapretStrategy);
+      if (s.zapretStrategySort !== undefined) setZapretSortRaw(s.zapretStrategySort);
       if (s.byedpiStrategy) setByeDPIStrategy(s.byedpiStrategy);
+      if (s.byedpiStrategySort !== undefined) setByeDPISortRaw(s.byedpiStrategySort);
       if (s.byedpiSni) setByeDPISni(s.byedpiSni);
       void refreshSplitState();
       void refreshDPIInfo();
@@ -1052,14 +1080,14 @@ export default function Connect() {
           onIconClick={handleIconClick}
           onEdit={(s) => setEditServer(s)}
           isZapret={isZapret}
-          zapretStrategies={zapretStrategies}
+          zapretStrategies={sortedZapretStrategies}
           zapretStrategy={zapretStrategy}
           zapretFound={zapretFound}
           zapretSummaries={zapretSummaries}
           onChangeZapretStrategy={st => void handleChangeZapretStrategy(st)}
           onOpenZapretSettings={() => navigate('/mw-settings?tab=zapret')}
           isByeDPI={isByeDPI}
-          byedpiStrategies={byedpiStrategies}
+          byedpiStrategies={sortedByeDPIStrategies}
           byedpiStrategy={byedpiStrategy}
           byedpiFound={byedpiFound}
           byedpiSni={byedpiSni}

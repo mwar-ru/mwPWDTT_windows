@@ -110,7 +110,11 @@ func (a *App) SetStartMinimized(v bool) error {
 }
 
 // ShouldStartHidden is read by main_windows.go before wails.Run creates the window.
+// If the app was just updated, it always starts visible (not hidden in tray) so the user sees the update notes.
 func (a *App) ShouldStartHidden() bool {
+	if a.IsPostUpdateLaunch() {
+		return false
+	}
 	return a.store.LoadSettings().StartMinimized
 }
 

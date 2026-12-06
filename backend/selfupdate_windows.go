@@ -105,6 +105,14 @@ func (a *App) installUpdate(allowReinstall bool) error {
 
 	a.Disconnect()
 
+	if a.store != nil {
+		_ = a.store.UpdateSettings(func(s *AppSettings) {
+			s.PostUpdateShowNotes = true
+			s.PostUpdateNotesBody = strings.TrimSpace(info.Body)
+			s.LastRunningVersion = Version
+		})
+	}
+
 	ps := fmt.Sprintf(`$ErrorActionPreference = 'Continue'
 $log = Join-Path $env:TEMP 'mwpwdtt-last-update.log'
 function Log($m) { Add-Content -LiteralPath $log -Value ("$(Get-Date -Format 'HH:mm:ss') " + $m) -ErrorAction SilentlyContinue }

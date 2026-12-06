@@ -4,19 +4,24 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.25"
+const Version = "1.6.0-st.26"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
 type App struct {
-	ctx    context.Context
-	bridge *Bridge
-	store  *Store
+	ctx                  context.Context
+	bridge               *Bridge
+	store                *Store
+	postUpdateMu         sync.Mutex
+	postUpdateDetected   bool
+	postUpdatePending    bool
+	postUpdateCachedBody string
 }
 
 // NewApp создаёт App. Вызывается из main() до wails.Run().
@@ -26,6 +31,84 @@ func NewApp() *App {
 	}
 }
 
+func normalizeListSortMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "default", "alpha", "test":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return ""
+	}
+}
+
+func (a *App) ensurePostUpdateChecked() {
+	if a == nil || a.store == nil {
+		return
+	}
+	a.postUpdateMu.Lock()
+	defer a.postUpdateMu.Unlock()
+	if a.postUpdateDetected {
+		return
+	}
+	a.postUpdateDetected = true
+
+	var show bool
+	var cachedBody string
+	_ = a.store.UpdateSettings(func(s *AppSettings) {
+		prevVer := strings.TrimPrefix(strings.TrimSpace(s.LastRunningVersion), "v")
+		curVer := strings.TrimPrefix(strings.TrimSpace(Version), "v")
+		if s.PostUpdateShowNotes || (prevVer != "" && prevVer != curVer) {
+			show = true
+			cachedBody = strings.TrimSpace(s.PostUpdateNotesBody)
+		}
+		s.PostUpdateShowNotes = false
+		s.PostUpdateNotesBody = ""
+		s.LastRunningVersion = Version
+	})
+
+	if show {
+		a.postUpdatePending = true
+		a.postUpdateCachedBody = cachedBody
+	}
+}
+
+// IsPostUpdateLaunch returns true if the current process launch immediately follows an app update.
+func (a *App) IsPostUpdateLaunch() bool {
+	a.ensurePostUpdateChecked()
+	a.postUpdateMu.Lock()
+	defer a.postUpdateMu.Unlock()
+	return a.postUpdatePending
+}
+
+// GetPostUpdateNotice returns the release notes for the just-installed version if this launch
+// immediately followed an update, so the frontend can automatically open the UpdateModal.
+func (a *App) GetPostUpdateNotice() *UpdateInfo {
+	a.ensurePostUpdateChecked()
+	a.postUpdateMu.Lock()
+	pending := a.postUpdatePending
+	body := a.postUpdateCachedBody
+	a.postUpdateMu.Unlock()
+	if !pending {
+		return nil
+	}
+	if body == "" {
+		body = ResolveCurrentReleaseNotes(Version)
+	}
+	tag := "v" + strings.TrimPrefix(strings.TrimSpace(Version), "v")
+	return &UpdateInfo{
+		Available: false,
+		Version:   Version,
+		URL:       fmt.Sprintf("https://github.com/mwar-ru/mwPWDTT_windows/releases/tag/%s", tag),
+		Body:      body,
+	}
+}
+
+// DismissPostUpdateNotice clears the in-memory post-update notice flag after the modal has been shown.
+func (a *App) DismissPostUpdateNotice() {
+	a.postUpdateMu.Lock()
+	a.postUpdatePending = false
+	a.postUpdateMu.Unlock()
+}
+
 // ═══════════════════════════════════════════════════
 // WAILS LIFECYCLE
 // ═══════════════════════════════════════════════════
@@ -33,6 +116,7 @@ func NewApp() *App {
 // Startup вызывается Wails после создания webview.
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+	a.ensurePostUpdateChecked()
 	a.ensureZapretTesterInit()
 	a.ensureByeDPITesterInit()
 
@@ -162,20 +246,24 @@ func (a *App) SetObfsAccepted(v bool) error {
 
 func (a *App) ensureZapretTesterInit() {
 	if a.store != nil {
-		zapretTester.initCachePath(a.store.Dir())
+		zapretTester.initStore(a.store)
 	}
 }
 
 func (a *App) GetZapretInfo() ZapretInfo {
 	a.ensureZapretTesterInit()
 	s := a.store.LoadSettings()
-	return DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	return info
 }
 
 func (a *App) CheckZapretUpdate() ZapretInfo {
 	a.ensureZapretTesterInit()
 	s := a.store.LoadSettings()
-	return CheckZapretUpdate(s.ZapretDir, s.ZapretStrategy)
+	info := CheckZapretUpdate(s.ZapretDir, s.ZapretStrategy)
+	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	return info
 }
 
 func (a *App) UpdateZapret() (ZapretInfo, error) {
@@ -197,6 +285,7 @@ func (a *App) InstallZapretVersion(targetVersion string) (ZapretInfo, error) {
 	info, err := UpdateZapretDir(s.ZapretDir, s.ZapretStrategy, targetVersion, func(level, msg string) {
 		a.onBridgeEvent("log", level, msg)
 	})
+	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
 	if err != nil {
 		return info, err
 	}
@@ -259,11 +348,14 @@ func (a *App) StopZapretTests() {
 
 func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {
 	a.ensureZapretTesterInit()
-	s := a.store.LoadSettings()
-	s.ZapretDir = customDir
-	s.ZapretStrategy = strategy
-	err := a.store.SaveSettings(s)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ZapretDir = customDir
+		st.ZapretStrategy = strategy
+		s = *st
+	})
 	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
 	if err != nil {
 		return info, err
 	}
@@ -273,6 +365,19 @@ func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {
 		}
 	}
 	return info, nil
+}
+
+func (a *App) SetZapretStrategySort(sortMode string) (ZapretInfo, error) {
+	a.ensureZapretTesterInit()
+	norm := normalizeListSortMode(sortMode)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ZapretStrategySort = norm
+		s = *st
+	})
+	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	info.StrategySort = norm
+	return info, err
 }
 
 func (a *App) PickZapretDirDialog() (string, error) {
@@ -293,7 +398,7 @@ func (a *App) PickZapretDirDialog() (string, error) {
 
 func (a *App) ensureByeDPITesterInit() {
 	if a.store != nil {
-		byedpiTester.initCachePath(a.store.Dir())
+		byedpiTester.initStore(a.store)
 	}
 }
 
@@ -579,6 +684,33 @@ func (a *App) PickByeDPIDirDialog() (string, error) {
 		Title:            "Выберите папку ByeDPI (где находится или будет установлен ciadpi.exe)",
 		DefaultDirectory: info.ResolvedDir,
 	})
+}
+
+func (a *App) SetByeDPIStrategySort(sortMode string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	norm := normalizeListSortMode(sortMode)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ByeDPIStrategySort = norm
+		s = *st
+	})
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) SetByeDPISNISort(sortMode string) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	norm := normalizeListSortMode(sortMode)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ByeDPISNISort = norm
+		s = *st
+	})
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) GetByeDPISNITestSummaries() map[string]ByeDPISNITestResult {
+	a.ensureByeDPITesterInit()
+	return byedpiTester.getSNISummaries()
 }
 
 func (a *App) GetByeDPITestSummaries() map[string]ZapretStrategySummary {
