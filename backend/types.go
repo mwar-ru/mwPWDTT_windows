@@ -32,6 +32,7 @@ type ZapretInfo struct {
 	Strategies         []string `json:"strategies"`
 	Selected           string   `json:"selected"`
 	StrategySort       string   `json:"strategySort,omitempty"`
+	SpeedTestTopN      int      `json:"speedTestTopN,omitempty"`
 	InstalledVersion   string   `json:"installedVersion"`
 	RecommendedVersion string   `json:"recommendedVersion"`
 	LatestVersion      string   `json:"latestVersion,omitempty"`
@@ -93,6 +94,7 @@ type ByeDPIInfo struct {
 	SNIPresets         []string                       `json:"sniPresets"`
 	StrategySort       string                         `json:"strategySort,omitempty"`
 	SNISort            string                         `json:"sniSort,omitempty"`
+	SpeedTestTopN      int                            `json:"speedTestTopN,omitempty"`
 	SNITestSummaries   map[string]ByeDPISNITestResult `json:"sniTestSummaries,omitempty"`
 	SystemProxy        bool                           `json:"systemProxy"`
 	InstalledVersion   string                         `json:"installedVersion"`
@@ -120,19 +122,20 @@ type ZapretTargetCheckResult struct {
 
 // ZapretStrategySummary — краткая сводка теста стратегии для отображения в списке выбора.
 type ZapretStrategySummary struct {
-	Strategy     string `json:"strategy"`
-	PassedChecks int    `json:"passedChecks"`
-	TotalChecks  int    `json:"totalChecks"`
-	HttpOK       int    `json:"httpOk"`
-	HttpErr      int    `json:"httpErr"`
-	HttpUnsup    int    `json:"httpUnsup"`
-	PingOK       int    `json:"pingOk"`
-	PingFail     int    `json:"pingFail"`
-	AvgPingMs    int    `json:"avgPingMs"`
-	SuccessRate  int    `json:"successRate"` // 0..100
-	TestedAt     string `json:"testedAt"`
-	TestedSNI    string `json:"testedSni,omitempty"`
-	Best         bool   `json:"best,omitempty"`
+	Strategy     string  `json:"strategy"`
+	PassedChecks int     `json:"passedChecks"`
+	TotalChecks  int     `json:"totalChecks"`
+	HttpOK       int     `json:"httpOk"`
+	HttpErr      int     `json:"httpErr"`
+	HttpUnsup    int     `json:"httpUnsup"`
+	PingOK       int     `json:"pingOk"`
+	PingFail     int     `json:"pingFail"`
+	AvgPingMs    int     `json:"avgPingMs"`
+	SuccessRate  int     `json:"successRate"` // 0..100
+	SpeedMbps    float64 `json:"speedMbps,omitempty"`
+	TestedAt     string  `json:"testedAt"`
+	TestedSNI    string  `json:"testedSni,omitempty"`
+	Best         bool    `json:"best,omitempty"`
 }
 
 // ZapretStrategyTestReport — полный отчёт тестирования одной стратегии Zapret / ByeDPI.
@@ -180,11 +183,13 @@ type AppSettings struct {
 	ZapretDir              string                              `json:"zapretDir,omitempty"`              // кастомный путь к папке zapret
 	ZapretStrategy         string                              `json:"zapretStrategy,omitempty"`         // выбранная .bat стратегия zapret
 	ZapretStrategySort     string                              `json:"zapretStrategySort,omitempty"`     // сортировка стратегий Zapret: default | alpha | test
+	ZapretSpeedTestTopN    int                                 `json:"zapretSpeedTestTopN,omitempty"`    // число лучших стратегий Zapret для проверки скорости (по умолчанию 5)
 	ZapretTestSummaries    map[string]ZapretStrategySummary    `json:"zapretTestSummaries,omitempty"`    // последние сводки тестов стратегий Zapret
 	ZapretTestReports      map[string]ZapretStrategyTestReport `json:"zapretTestReports,omitempty"`      // полные отчёты последних тестов стратегий Zapret
 	ByeDPIDir              string                              `json:"byedpiDir,omitempty"`              // кастомный путь к папке byedpi (ciadpi.exe)
 	ByeDPIStrategy         string                              `json:"byedpiStrategy,omitempty"`         // ID выбранной стратегии ByeDPI
 	ByeDPIStrategySort     string                              `json:"byedpiStrategySort,omitempty"`     // сортировка стратегий ByeDPI: default | alpha | test
+	ByeDPISpeedTestTopN    int                                 `json:"byedpiSpeedTestTopN,omitempty"`    // число лучших стратегий ByeDPI для проверки скорости (по умолчанию 5)
 	ByeDPISNI              string                              `json:"byedpiSni,omitempty"`              // выбранный SNI для {sni} в ByeDPI
 	ByeDPISNISort          string                              `json:"byedpiSniSort,omitempty"`          // сортировка списка SNI: default | alpha | test
 	ByeDPICustomSNIs       []string                            `json:"byedpiCustomSnis,omitempty"`       // добавленные пользователем и синхронизированные SNI

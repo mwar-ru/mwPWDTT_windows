@@ -42,12 +42,14 @@ import type {
   ZapretTestProgress,
 } from '../lib/types';
 import {
+  SPEED_TEST_TOP_N_PRESETS,
   formatByeDPIStrategyLabel,
   formatSortModeLabel,
   formatZapretStrategyLabel,
   getByeDPISniSummary,
   hasAnyTestResults,
   nextSortMode,
+  normalizeSpeedTestTopN,
   resolveEffectiveSortMode,
   sortByeDPISnisByMode,
   sortByeDPIStrategiesByMode,
@@ -125,6 +127,7 @@ type WailsAppExt = {
   StopZapretTests?: () => Promise<void>;
   SetZapretConfig?: (customDir: string, strategy: string) => Promise<ZapretInfo>;
   SetZapretStrategySort?: (sortMode: string) => Promise<ZapretInfo>;
+  SetZapretSpeedTestTopN?: (topN: number) => Promise<ZapretInfo>;
   PickZapretDirDialog?: () => Promise<string>;
   // ByeDPI bindings
   GetByeDPIInfo?: () => Promise<ByeDPIInfo>;
@@ -135,6 +138,7 @@ type WailsAppExt = {
   SetByeDPIConfig?: (customDir: string, strategy: string, sni: string, systemProxy: boolean) => Promise<ByeDPIInfo>;
   SetByeDPIStrategySort?: (sortMode: string) => Promise<ByeDPIInfo>;
   SetByeDPISNISort?: (sortMode: string) => Promise<ByeDPIInfo>;
+  SetByeDPISpeedTestTopN?: (topN: number) => Promise<ByeDPIInfo>;
   SaveByeDPICustomStrategy?: (id: string, name: string, args: string) => Promise<ByeDPIInfo>;
   DeleteByeDPICustomStrategy?: (id: string) => Promise<ByeDPIInfo>;
   AddByeDPISNI?: (sni: string) => Promise<ByeDPIInfo>;
@@ -215,6 +219,8 @@ export default function ForkSettings() {
   const [testingZapret, setTestingZapret] = useState(false);
   const [testProgress, setTestProgress] = useState<ZapretTestProgress | null>(null);
   const [activeReport, setActiveReport] = useState<ZapretStrategyTestReport | null>(null);
+  const [zapretCustomTopNOpen, setZapretCustomTopNOpen] = useState(false);
+  const [zapretCustomTopNInput, setZapretCustomTopNInput] = useState('');
 
   // ByeDPI state
   const [byedpiInfo, setByeDPIInfo] = useState<ByeDPIInfo | null>(null);
@@ -235,6 +241,8 @@ export default function ForkSettings() {
   const [testingByeDPI, setTestingByeDPI] = useState(false);
   const [byedpiProgress, setByeDPIProgress] = useState<ZapretTestProgress | null>(null);
   const [activeByeDPIReport, setActiveByeDPIReport] = useState<ZapretStrategyTestReport | null>(null);
+  const [byedpiCustomTopNOpen, setByeDPICustomTopNOpen] = useState(false);
+  const [byedpiCustomTopNInput, setByeDPICustomTopNInput] = useState('');
 
   const proxyEnabled = !!settings.proxyMode;
   const proxyPort = settings.proxyPort || 10808;
@@ -325,6 +333,9 @@ export default function ForkSettings() {
         if (localInfo.strategySort) {
           update('zapretStrategySort', localInfo.strategySort as AppSettings['zapretStrategySort']);
         }
+        if (localInfo.speedTestTopN) {
+          update('zapretSpeedTestTopN', normalizeSpeedTestTopN(localInfo.speedTestTopN));
+        }
       }
       void refreshTestSummaries();
       if (checkRemote && ext?.CheckZapretUpdate) {
@@ -356,6 +367,9 @@ export default function ForkSettings() {
         }
         if (localInfo.sniSort) {
           update('byedpiSniSort', localInfo.sniSort as AppSettings['byedpiSniSort']);
+        }
+        if (localInfo.speedTestTopN) {
+          update('byedpiSpeedTestTopN', normalizeSpeedTestTopN(localInfo.speedTestTopN));
         }
         if (localInfo.sniTestSummaries) {
           setByeDPISniSummaries(localInfo.sniTestSummaries);
@@ -615,8 +629,9 @@ export default function ForkSettings() {
       setTestReports(prev => ({ ...prev, [rep.strategy]: rep }));
       setActiveReport(rep);
       await refreshTestSummaries();
+      const speedNote = (rep.summary.speedMbps ?? 0) > 0 ? ` · ↓ ${rep.summary.speedMbps!.toFixed(1)} Мбит/с` : '';
       toastStore.show(
-        `Тест ${strat.replace(/\.bat$/i, '')}: успешно ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ср. пинг ${rep.summary.avgPingMs} мс`,
+        `Тест ${strat.replace(/\.bat$/i, '')}: успешно ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ср. пинг ${rep.summary.avgPingMs} мс${speedNote}`,
         4000,
       );
     } catch (e) {
@@ -649,8 +664,9 @@ export default function ForkSettings() {
       if (reps && reps.length > 0) {
         const best = reps.find(r => r.summary.best) || reps[0];
         setActiveReport(best);
+        const speedNote = (best.summary.speedMbps ?? 0) > 0 ? `, ↓ ${best.summary.speedMbps!.toFixed(1)} Мбит/с` : '';
         toastStore.show(
-          `Тестирование завершено. Лучшая стратегия: ${best.strategy.replace(/\.bat$/i, '')} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс)`,
+          `Тестирование завершено. Лучшая стратегия: ${best.strategy.replace(/\.bat$/i, '')} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс${speedNote})`,
           4500,
         );
       }
@@ -1065,8 +1081,9 @@ export default function ForkSettings() {
       if (rep.testedSni && rep.summary.passedChecks > 0) {
         await handleApplyByeDPISni(rep.testedSni);
       }
+      const speedNote = (rep.summary.speedMbps ?? 0) > 0 ? ` · ↓ ${rep.summary.speedMbps!.toFixed(1)} Мбит/с` : '';
       toastStore.show(
-        `Тест ByeDPI (${stratId}${rep.testedSni ? `, лучший SNI: ${rep.testedSni}` : ''}): ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ${rep.summary.avgPingMs} мс`,
+        `Тест ByeDPI (${stratId}${rep.testedSni ? `, лучший SNI: ${rep.testedSni}` : ''}): ${rep.summary.passedChecks}/${rep.summary.totalChecks} · ${rep.summary.avgPingMs} мс${speedNote}`,
         4000,
       );
     } catch (e) {
@@ -1109,8 +1126,9 @@ export default function ForkSettings() {
         setActiveByeDPIReport(best);
         const bestName =
           (byedpiInfo?.strategies || []).find(s => s.id === best.strategy)?.name || best.strategy;
+        const speedNote = (best.summary.speedMbps ?? 0) > 0 ? `, ↓ ${best.summary.speedMbps!.toFixed(1)} Мбит/с` : '';
         toastStore.show(
-          `Тестирование ByeDPI завершено. Лучшая: ${bestName} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс${
+          `Тестирование ByeDPI завершено. Лучшая: ${bestName} (${best.summary.passedChecks}/${best.summary.totalChecks}, ${best.summary.avgPingMs} мс${speedNote}${
             best.testedSni ? `, SNI: ${best.testedSni}` : ''
           })`,
           4500,
@@ -1308,6 +1326,34 @@ export default function ForkSettings() {
     toastStore.show(`Сортировка стратегий Zapret: ${formatSortModeLabel(next)}`, 2400);
   };
 
+  const zapretSpeedTopN = normalizeSpeedTestTopN(
+    settings.zapretSpeedTestTopN ?? zapretInfo?.speedTestTopN,
+  );
+  const isZapretCustomTopN =
+    zapretCustomTopNOpen ||
+    !(SPEED_TEST_TOP_N_PRESETS as readonly number[]).includes(zapretSpeedTopN);
+
+  const handleSelectZapretSpeedTopN = async (rawN: number, keepCustomOpen = false) => {
+    const norm = normalizeSpeedTestTopN(rawN);
+    setZapretCustomTopNOpen(keepCustomOpen);
+    setZapretCustomTopNInput(String(norm));
+    update('zapretSpeedTestTopN', norm);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetZapretSpeedTestTopN) {
+        const info = await ext.SetZapretSpeedTestTopN(norm);
+        setZapretInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
+      }
+    } catch {
+      // ignore outside Wails
+    }
+    toastStore.show(`Zapret: проверка скорости соединения у ТОП-${norm} лучших стратегий`, 2500);
+  };
+
   const currentStrategy =
     settings.zapretStrategy || zapretInfo?.selected || 'general (ALT).bat';
 
@@ -1416,6 +1462,34 @@ export default function ForkSettings() {
       // ignore outside Wails
     }
     toastStore.show(`Сортировка списка Fake SNI: ${formatSortModeLabel(next)}`, 2400);
+  };
+
+  const byedpiSpeedTopN = normalizeSpeedTestTopN(
+    settings.byedpiSpeedTestTopN ?? byedpiInfo?.speedTestTopN,
+  );
+  const isByeDPICustomTopN =
+    byedpiCustomTopNOpen ||
+    !(SPEED_TEST_TOP_N_PRESETS as readonly number[]).includes(byedpiSpeedTopN);
+
+  const handleSelectByeDPISpeedTopN = async (rawN: number, keepCustomOpen = false) => {
+    const norm = normalizeSpeedTestTopN(rawN);
+    setByeDPICustomTopNOpen(keepCustomOpen);
+    setByeDPICustomTopNInput(String(norm));
+    update('byedpiSpeedTestTopN', norm);
+    try {
+      const ext = getAppExt();
+      if (ext?.SetByeDPISpeedTestTopN) {
+        const info = await ext.SetByeDPISpeedTestTopN(norm);
+        setByeDPIInfo(prev => ({
+          ...info,
+          latestVersion: prev?.latestVersion || info.latestVersion,
+          updateAvailable: prev?.updateAvailable ?? info.updateAvailable,
+        }));
+      }
+    } catch {
+      // ignore outside Wails
+    }
+    toastStore.show(`ByeDPI: проверка скорости соединения у ТОП-${norm} лучших стратегий`, 2500);
   };
 
   const currentByeDPIId =
@@ -1946,6 +2020,7 @@ export default function ForkSettings() {
                     }}
                   >
                     ✓ {currentSummary.passedChecks}/{currentSummary.totalChecks} · {currentSummary.avgPingMs} мс
+                    {(currentSummary.speedMbps ?? 0) > 0 ? ` · ↓ ${currentSummary.speedMbps!.toFixed(1)} Мбит/с` : ''}
                   </span>
                 )}
               </span>
@@ -1990,7 +2065,7 @@ export default function ForkSettings() {
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <div>
                 <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span>Тестирование стратегий Zapret (HTTP / TLS 1.2 / TLS 1.3 / Ping)</span>
+                  <span>Тестирование стратегий Zapret (HTTP / TLS 1.2 / TLS 1.3 / Ping / Скорость)</span>
                   {bestSummary && (
                     <span
                       style={{
@@ -2007,12 +2082,13 @@ export default function ForkSettings() {
                       }}
                     >
                       <IconTrophy size={12} />
-                      Лучшая: {bestSummary.strategy.replace(/\.bat$/i, '')} ({bestSummary.passedChecks}/{bestSummary.totalChecks} · {bestSummary.avgPingMs} мс)
+                      Лучшая: {bestSummary.strategy.replace(/\.bat$/i, '')} ({bestSummary.passedChecks}/{bestSummary.totalChecks} · {bestSummary.avgPingMs} мс
+                      {(bestSummary.speedMbps ?? 0) > 0 ? ` · ↓ ${bestSummary.speedMbps!.toFixed(1)} Мбит/с` : ''})
                     </span>
                   )}
                 </div>
                 <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                  Проверяет доступность Discord, YouTube, Google, Cloudflare и DNS из utils\targets.txt прямо в приложении.
+                  Проверяет доступность Discord, YouTube, Google, Cloudflare и DNS из utils\targets.txt, а после теста автоматически замеряет скорость соединения у ТОП-{zapretSpeedTopN} лучших стратегий.
                 </div>
               </div>
 
@@ -2056,6 +2132,94 @@ export default function ForkSettings() {
                     <IconPlayerStop size={14} />
                     Остановить тест
                   </button>
+                )}
+              </div>
+            </div>
+
+            {/* Выбор N лучших стратегий для проверки скорости после теста Zapret */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '7px 10px',
+                borderRadius: 8,
+                background: 'var(--bg-2)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                Проверка скорости соединения после теста у N лучших результатов:
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {SPEED_TEST_TOP_N_PRESETS.map(presetN => {
+                  const active = !zapretCustomTopNOpen && zapretSpeedTopN === presetN;
+                  return (
+                    <button
+                      key={presetN}
+                      type="button"
+                      disabled={testingZapret}
+                      className={`fs-sni-pill${active ? ' fs-sni-pill--active' : ''}`}
+                      onClick={() => void handleSelectZapretSpeedTopN(presetN, false)}
+                      title={
+                        presetN === 5
+                          ? 'По умолчанию: проверять скорость у 5 лучших стратегий'
+                          : `Проверять скорость у ${presetN} лучших стратегий`
+                      }
+                    >
+                      ТОП-{presetN}
+                      {presetN === 5 ? ' (по умолч.)' : ''}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={testingZapret}
+                  className={`fs-sni-pill${isZapretCustomTopN ? ' fs-sni-pill--active' : ''}`}
+                  onClick={() => {
+                    setZapretCustomTopNOpen(true);
+                    setZapretCustomTopNInput(String(zapretSpeedTopN));
+                  }}
+                  title="Указать своё количество лучших стратегий N (от 1 до 100)"
+                >
+                  Своё{!(SPEED_TEST_TOP_N_PRESETS as readonly number[]).includes(zapretSpeedTopN) ? ` (${zapretSpeedTopN})` : ''}
+                </button>
+                {isZapretCustomTopN && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <input
+                      type="number"
+                      className="fs-port-input"
+                      style={{ width: 64, padding: '2px 6px', fontSize: 11.5 }}
+                      min={1}
+                      max={100}
+                      disabled={testingZapret}
+                      value={zapretCustomTopNInput || String(zapretSpeedTopN)}
+                      onChange={e => setZapretCustomTopNInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          const parsed = parseInt(zapretCustomTopNInput, 10);
+                          if (!Number.isNaN(parsed) && parsed >= 1) {
+                            void handleSelectZapretSpeedTopN(parsed, true);
+                          }
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={testingZapret}
+                      className="fs-sni-pill fs-sni-pill--active"
+                      onClick={() => {
+                        const parsed = parseInt(zapretCustomTopNInput || String(zapretSpeedTopN), 10);
+                        if (!Number.isNaN(parsed) && parsed >= 1) {
+                          void handleSelectZapretSpeedTopN(parsed, true);
+                        }
+                      }}
+                    >
+                      ОК
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -2108,6 +2272,12 @@ export default function ForkSettings() {
                         {sm.passedChecks}/{sm.totalChecks}
                       </span>{' '}
                       · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
+                      {(sm.speedMbps ?? 0) > 0 && (
+                        <>
+                          {' '}
+                          · <span style={{ color: '#10b981', fontWeight: 700 }}>↓ {sm.speedMbps!.toFixed(1)} Мбит/с</span>
+                        </>
+                      )}
                     </button>
                   );
                 })}
@@ -2206,6 +2376,7 @@ export default function ForkSettings() {
                   </div>
                   <span style={{ color: '#38bdf8' }}>
                     Успешно: {activeReport.summary.passedChecks}/{activeReport.summary.totalChecks} ({activeReport.summary.successRate}%) · Ср. пинг: {activeReport.summary.avgPingMs} мс
+                    {(activeReport.summary.speedMbps ?? 0) > 0 ? ` · Скорость: ↓ ${activeReport.summary.speedMbps!.toFixed(1)} Мбит/с` : ''}
                   </span>
                 </div>
 
@@ -2612,6 +2783,7 @@ export default function ForkSettings() {
                       }}
                     >
                       ✓ {currentByeDPISummary.passedChecks}/{currentByeDPISummary.totalChecks} · {currentByeDPISummary.avgPingMs} мс
+                      {(currentByeDPISummary.speedMbps ?? 0) > 0 ? ` · ↓ ${currentByeDPISummary.speedMbps!.toFixed(1)} Мбит/с` : ''}
                     </span>
                   )}
                 </div>
@@ -2816,7 +2988,7 @@ export default function ForkSettings() {
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <div>
                 <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span>Тестирование стратегий ByeDPI (HTTP / TLS 1.2 / TLS 1.3 / Ping)</span>
+                  <span>Тестирование стратегий ByeDPI (HTTP / TLS 1.2 / TLS 1.3 / Ping / Скорость)</span>
                   {bestByeDPISummary && (
                     <span
                       style={{
@@ -2833,12 +3005,14 @@ export default function ForkSettings() {
                       }}
                     >
                       <IconTrophy size={12} />
-                      Лучшая: {byedpiNameById(bestByeDPISummary.strategy).split('·')[0].trim()} ({bestByeDPISummary.passedChecks}/{bestByeDPISummary.totalChecks} · {bestByeDPISummary.avgPingMs} мс{bestByeDPISummary.testedSni ? ` · SNI:${bestByeDPISummary.testedSni}` : ''})
+                      Лучшая: {byedpiNameById(bestByeDPISummary.strategy).split('·')[0].trim()} ({bestByeDPISummary.passedChecks}/{bestByeDPISummary.totalChecks} · {bestByeDPISummary.avgPingMs} мс
+                      {(bestByeDPISummary.speedMbps ?? 0) > 0 ? ` · ↓ ${bestByeDPISummary.speedMbps!.toFixed(1)} Мбит/с` : ''}
+                      {bestByeDPISummary.testedSni ? ` · SNI:${bestByeDPISummary.testedSni}` : ''})
                     </span>
                   )}
                 </div>
                 <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>
-                  Поднимает изолированный ciadpi.exe и проверяет цели Discord, YouTube, Google, Cloudflare и DNS через SOCKS5. Для стратегий с <code>[SNI]</code> (или при подборе SNI) умеет автоматически перебирать выбранные SNI и сохранять лучший.
+                  Поднимает изолированный ciadpi.exe, проверяет цели Discord, YouTube, Google, Cloudflare и DNS через SOCKS5, а после теста автоматически замеряет скорость соединения у ТОП-{byedpiSpeedTopN} лучших результатов.
                 </div>
               </div>
 
@@ -2896,6 +3070,94 @@ export default function ForkSettings() {
                     <IconPlayerStop size={14} />
                     Остановить тест
                   </button>
+                )}
+              </div>
+            </div>
+
+            {/* Выбор N лучших стратегий для проверки скорости после теста ByeDPI */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '7px 10px',
+                borderRadius: 8,
+                background: 'var(--bg-2)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                Проверка скорости соединения после теста у N лучших результатов:
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {SPEED_TEST_TOP_N_PRESETS.map(presetN => {
+                  const active = !byedpiCustomTopNOpen && byedpiSpeedTopN === presetN;
+                  return (
+                    <button
+                      key={presetN}
+                      type="button"
+                      disabled={testingByeDPI}
+                      className={`fs-sni-pill${active ? ' fs-sni-pill--active' : ''}`}
+                      onClick={() => void handleSelectByeDPISpeedTopN(presetN, false)}
+                      title={
+                        presetN === 5
+                          ? 'По умолчанию: проверять скорость у 5 лучших стратегий'
+                          : `Проверять скорость у ${presetN} лучших стратегий`
+                      }
+                    >
+                      ТОП-{presetN}
+                      {presetN === 5 ? ' (по умолч.)' : ''}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={testingByeDPI}
+                  className={`fs-sni-pill${isByeDPICustomTopN ? ' fs-sni-pill--active' : ''}`}
+                  onClick={() => {
+                    setByeDPICustomTopNOpen(true);
+                    setByeDPICustomTopNInput(String(byedpiSpeedTopN));
+                  }}
+                  title="Указать своё количество лучших стратегий N (от 1 до 100)"
+                >
+                  Своё{!(SPEED_TEST_TOP_N_PRESETS as readonly number[]).includes(byedpiSpeedTopN) ? ` (${byedpiSpeedTopN})` : ''}
+                </button>
+                {isByeDPICustomTopN && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <input
+                      type="number"
+                      className="fs-port-input"
+                      style={{ width: 64, padding: '2px 6px', fontSize: 11.5 }}
+                      min={1}
+                      max={100}
+                      disabled={testingByeDPI}
+                      value={byedpiCustomTopNInput || String(byedpiSpeedTopN)}
+                      onChange={e => setByeDPICustomTopNInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          const parsed = parseInt(byedpiCustomTopNInput, 10);
+                          if (!Number.isNaN(parsed) && parsed >= 1) {
+                            void handleSelectByeDPISpeedTopN(parsed, true);
+                          }
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={testingByeDPI}
+                      className="fs-sni-pill fs-sni-pill--active"
+                      onClick={() => {
+                        const parsed = parseInt(byedpiCustomTopNInput || String(byedpiSpeedTopN), 10);
+                        if (!Number.isNaN(parsed) && parsed >= 1) {
+                          void handleSelectByeDPISpeedTopN(parsed, true);
+                        }
+                      }}
+                    >
+                      ОК
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -3016,6 +3278,12 @@ export default function ForkSettings() {
                         {sm.passedChecks}/{sm.totalChecks}
                       </span>{' '}
                       · <span style={{ color: '#06b6d4' }}>{sm.avgPingMs} мс</span>
+                      {(sm.speedMbps ?? 0) > 0 && (
+                        <>
+                          {' '}
+                          · <span style={{ color: '#10b981', fontWeight: 700 }}>↓ {sm.speedMbps!.toFixed(1)} Мбит/с</span>
+                        </>
+                      )}
                       {sm.testedSni && (
                         <span style={{ color: '#a78bfa', marginLeft: 4 }}>[{sm.testedSni}]</span>
                       )}
@@ -3118,6 +3386,7 @@ export default function ForkSettings() {
                   </div>
                   <span style={{ color: '#38bdf8' }}>
                     Успешно: {activeByeDPIReport.summary.passedChecks}/{activeByeDPIReport.summary.totalChecks} ({activeByeDPIReport.summary.successRate}%) · Ср. пинг: {activeByeDPIReport.summary.avgPingMs} мс
+                    {(activeByeDPIReport.summary.speedMbps ?? 0) > 0 ? ` · Скорость: ↓ ${activeByeDPIReport.summary.speedMbps!.toFixed(1)} Мбит/с` : ''}
                   </span>
                 </div>
 

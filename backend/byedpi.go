@@ -725,6 +725,7 @@ func DiscoverByeDPI(s AppSettings) ByeDPIInfo {
 		SNIPresets:         sniPresets,
 		StrategySort:       strings.TrimSpace(s.ByeDPIStrategySort),
 		SNISort:            strings.TrimSpace(s.ByeDPISNISort),
+		SpeedTestTopN:      normalizeSpeedTestTopN(s.ByeDPISpeedTestTopN),
 		SNITestSummaries:   sniSummaries,
 		SystemProxy:        resolveByeDPISystemProxySetting(s),
 		RecommendedVersion: RecommendedByeDPIVersion,

@@ -16,6 +16,18 @@ export interface Server {
 
 export type ListSortMode = 'default' | 'alpha' | 'test';
 
+export const DEFAULT_SPEED_TEST_TOP_N = 5;
+export const SPEED_TEST_TOP_N_PRESETS = [3, 5, 10] as const;
+
+export function normalizeSpeedTestTopN(n?: number): number {
+  if (typeof n !== 'number' || !Number.isFinite(n) || Math.floor(n) <= 0) {
+    return DEFAULT_SPEED_TEST_TOP_N;
+  }
+  const intVal = Math.floor(n);
+  if (intVal > 100) return 100;
+  return intVal;
+}
+
 export interface ZapretInfo {
   resolvedDir: string;
   customDir: string;
@@ -24,6 +36,7 @@ export interface ZapretInfo {
   strategies: string[];
   selected: string;
   strategySort?: string;
+  speedTestTopN?: number;
   installedVersion?: string;
   recommendedVersion?: string;
   latestVersion?: string;
@@ -75,6 +88,7 @@ export interface ByeDPIInfo {
   systemProxy: boolean;
   strategySort?: string;
   sniSort?: string;
+  speedTestTopN?: number;
   sniTestSummaries?: Record<string, ByeDPISNITestResult>;
   installedVersion?: string;
   recommendedVersion?: string;
@@ -109,6 +123,7 @@ export interface ZapretStrategySummary {
   pingFail: number;
   avgPingMs: number;
   successRate: number;
+  speedMbps?: number;
   testedAt: string;
   testedSni?: string;
   best?: boolean;
@@ -214,8 +229,8 @@ export function formatSortModeLabel(mode: ListSortMode): string {
 }
 
 function compareTestSummariesDesc(
-  a?: { passedChecks?: number; totalChecks?: number; avgPingMs?: number; successRate?: number; best?: boolean },
-  b?: { passedChecks?: number; totalChecks?: number; avgPingMs?: number; successRate?: number; best?: boolean },
+  a?: { passedChecks?: number; totalChecks?: number; avgPingMs?: number; successRate?: number; speedMbps?: number; best?: boolean },
+  b?: { passedChecks?: number; totalChecks?: number; avgPingMs?: number; successRate?: number; speedMbps?: number; best?: boolean },
 ): number {
   const aTested = Boolean(a && (a.totalChecks ?? 0) > 0);
   const bTested = Boolean(b && (b.totalChecks ?? 0) > 0);
@@ -230,10 +245,18 @@ function compareTestSummariesDesc(
   const bRate = b.successRate ?? 0;
   if (aRate !== bRate) return bRate - aRate;
 
+  const aSpeed = a.speedMbps ?? 0;
+  const bSpeed = b.speedMbps ?? 0;
+  if (aSpeed > 0 && bSpeed > 0 && Math.abs(aSpeed - bSpeed) >= 0.5) {
+    return bSpeed - aSpeed;
+  }
+
   const aPing = a.avgPingMs ?? 0;
   const bPing = b.avgPingMs ?? 0;
   if (aPing > 0 && bPing > 0 && aPing !== bPing) return aPing - bPing;
   if ((aPing > 0) !== (bPing > 0)) return aPing > 0 ? -1 : 1;
+
+  if (aSpeed !== bSpeed) return bSpeed - aSpeed;
 
   if (Boolean(a.best) !== Boolean(b.best)) return a.best ? -1 : 1;
   return 0;
@@ -333,7 +356,8 @@ export function formatZapretStrategyLabel(
   if (!sum || sum.totalChecks <= 0) return base;
   const bestStar = sum.best ? '★ ' : '';
   const pingPart = sum.avgPingMs > 0 ? ` · ${sum.avgPingMs} мс` : '';
-  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}`;
+  const speedPart = (sum.speedMbps ?? 0) > 0 ? ` · ↓ ${sum.speedMbps!.toFixed(1)} Мбит/с` : '';
+  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}${speedPart}`;
 }
 
 export function formatByeDPIStrategyLabel(
@@ -348,8 +372,9 @@ export function formatByeDPIStrategyLabel(
   if (!sum || sum.totalChecks <= 0) return base;
   const bestStar = sum.best ? '★ ' : '';
   const pingPart = sum.avgPingMs > 0 ? ` · ${sum.avgPingMs} мс` : '';
+  const speedPart = (sum.speedMbps ?? 0) > 0 ? ` · ↓ ${sum.speedMbps!.toFixed(1)} Мбит/с` : '';
   const sniPart = sum.testedSni ? ` · SNI:${sum.testedSni}` : '';
-  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}${sniPart}`;
+  return `${bestStar}${base} — ✓ ${sum.passedChecks}/${sum.totalChecks}${pingPart}${speedPart}${sniPart}`;
 }
 
 export interface AppSettings {
@@ -364,12 +389,14 @@ export interface AppSettings {
   zapretDir?: string;
   zapretStrategy?: string;
   zapretStrategySort?: ListSortMode;
+  zapretSpeedTestTopN?: number;
   byedpiDir?: string;
   byedpiStrategy?: string;
   byedpiSni?: string;
   byedpiSystemProxy?: boolean;
   byedpiStrategySort?: ListSortMode;
   byedpiSniSort?: ListSortMode;
+  byedpiSpeedTestTopN?: number;
 }
 
 export type TunnelState = 'idle' | 'connecting' | 'connected' | 'disconnecting';

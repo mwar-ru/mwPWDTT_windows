@@ -10,7 +10,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.26"
+const Version = "1.6.0-st.27"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -255,6 +255,7 @@ func (a *App) GetZapretInfo() ZapretInfo {
 	s := a.store.LoadSettings()
 	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
 	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	info.SpeedTestTopN = normalizeSpeedTestTopN(s.ZapretSpeedTestTopN)
 	return info
 }
 
@@ -263,6 +264,7 @@ func (a *App) CheckZapretUpdate() ZapretInfo {
 	s := a.store.LoadSettings()
 	info := CheckZapretUpdate(s.ZapretDir, s.ZapretStrategy)
 	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	info.SpeedTestTopN = normalizeSpeedTestTopN(s.ZapretSpeedTestTopN)
 	return info
 }
 
@@ -286,6 +288,7 @@ func (a *App) InstallZapretVersion(targetVersion string) (ZapretInfo, error) {
 		a.onBridgeEvent("log", level, msg)
 	})
 	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	info.SpeedTestTopN = normalizeSpeedTestTopN(s.ZapretSpeedTestTopN)
 	if err != nil {
 		return info, err
 	}
@@ -356,6 +359,7 @@ func (a *App) SetZapretConfig(customDir, strategy string) (ZapretInfo, error) {
 	})
 	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
 	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	info.SpeedTestTopN = normalizeSpeedTestTopN(s.ZapretSpeedTestTopN)
 	if err != nil {
 		return info, err
 	}
@@ -377,6 +381,21 @@ func (a *App) SetZapretStrategySort(sortMode string) (ZapretInfo, error) {
 	})
 	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
 	info.StrategySort = norm
+	info.SpeedTestTopN = normalizeSpeedTestTopN(s.ZapretSpeedTestTopN)
+	return info, err
+}
+
+func (a *App) SetZapretSpeedTestTopN(topN int) (ZapretInfo, error) {
+	a.ensureZapretTesterInit()
+	norm := normalizeSpeedTestTopN(topN)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ZapretSpeedTestTopN = norm
+		s = *st
+	})
+	info := DiscoverZapret(s.ZapretDir, s.ZapretStrategy)
+	info.StrategySort = normalizeListSortMode(s.ZapretStrategySort)
+	info.SpeedTestTopN = norm
 	return info, err
 }
 
@@ -703,6 +722,17 @@ func (a *App) SetByeDPISNISort(sortMode string) (ByeDPIInfo, error) {
 	var s AppSettings
 	err := a.store.UpdateSettings(func(st *AppSettings) {
 		st.ByeDPISNISort = norm
+		s = *st
+	})
+	return DiscoverByeDPI(s), err
+}
+
+func (a *App) SetByeDPISpeedTestTopN(topN int) (ByeDPIInfo, error) {
+	a.ensureByeDPITesterInit()
+	norm := normalizeSpeedTestTopN(topN)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ByeDPISpeedTestTopN = norm
 		s = *st
 	})
 	return DiscoverByeDPI(s), err

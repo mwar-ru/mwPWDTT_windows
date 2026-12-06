@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
+  DEFAULT_SPEED_TEST_TOP_N,
+  normalizeSpeedTestTopN,
+  formatZapretStrategyLabel,
+  formatByeDPIStrategyLabel,
   resolveEffectiveSortMode,
   nextSortMode,
   sortZapretStrategiesByMode,
@@ -11,6 +15,87 @@ import {
 } from '../lib/types';
 
 describe('strategy and SNI sorting modes', () => {
+  it('normalizes speed test top N with default 5 and bounds 1..100', () => {
+    expect(DEFAULT_SPEED_TEST_TOP_N).toBe(5);
+    expect(normalizeSpeedTestTopN(undefined)).toBe(5);
+    expect(normalizeSpeedTestTopN(0)).toBe(5);
+    expect(normalizeSpeedTestTopN(-3)).toBe(5);
+    expect(normalizeSpeedTestTopN(3)).toBe(3);
+    expect(normalizeSpeedTestTopN(5)).toBe(5);
+    expect(normalizeSpeedTestTopN(10)).toBe(10);
+    expect(normalizeSpeedTestTopN(15)).toBe(15);
+    expect(normalizeSpeedTestTopN(250)).toBe(100);
+  });
+
+  it('includes measured speedMbps in Zapret and ByeDPI strategy labels and sorting', () => {
+    const summaries: Record<string, ZapretStrategySummary> = {
+      'general.bat': {
+        strategy: 'general.bat',
+        passedChecks: 16,
+        totalChecks: 16,
+        httpOk: 4,
+        httpErr: 0,
+        httpUnsup: 0,
+        pingOk: 4,
+        pingFail: 0,
+        avgPingMs: 35,
+        successRate: 100,
+        speedMbps: 12.4,
+        testedAt: '2026-12-06',
+      },
+      'general (ALT).bat': {
+        strategy: 'general (ALT).bat',
+        passedChecks: 16,
+        totalChecks: 16,
+        httpOk: 4,
+        httpErr: 0,
+        httpUnsup: 0,
+        pingOk: 4,
+        pingFail: 0,
+        avgPingMs: 38,
+        successRate: 100,
+        speedMbps: 48.6,
+        testedAt: '2026-12-06',
+        best: true,
+      },
+    };
+
+    expect(formatZapretStrategyLabel('general (ALT).bat', summaries, true)).toBe(
+      '★ general (ALT) — ✓ 16/16 · 38 мс · ↓ 48.6 Мбит/с',
+    );
+    expect(
+      sortZapretStrategiesByMode(['general.bat', 'general (ALT).bat'], 'test', summaries),
+    ).toEqual(['general (ALT).bat', 'general.bat']);
+
+    const preset: ByeDPIStrategyPreset = {
+      id: 'bbdpi_05',
+      name: 'BBDPI #05',
+      args: '-n {sni}',
+      usesSni: true,
+    };
+    const byedpiSum: Record<string, ZapretStrategySummary> = {
+      bbdpi_05: {
+        strategy: 'bbdpi_05',
+        passedChecks: 16,
+        totalChecks: 16,
+        httpOk: 4,
+        httpErr: 0,
+        httpUnsup: 0,
+        pingOk: 4,
+        pingFail: 0,
+        avgPingMs: 28,
+        successRate: 100,
+        speedMbps: 64.2,
+        testedAt: '2026-12-06',
+        testedSni: 'gosuslugi.ru',
+        best: true,
+      },
+    };
+    expect(formatByeDPIStrategyLabel(preset, byedpiSum)).toBe(
+      '★ BBDPI #05 [SNI] — ✓ 16/16 · 28 мс · ↓ 64.2 Мбит/с · SNI:gosuslugi.ru',
+    );
+  });
+
   it('defaults to test sort when test results exist and no explicit sort is saved', () => {
     expect(resolveEffectiveSortMode(undefined, false)).toBe('default');
     expect(resolveEffectiveSortMode(undefined, true)).toBe('test');

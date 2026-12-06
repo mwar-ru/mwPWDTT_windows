@@ -670,6 +670,38 @@ func normalizeCandidateSNIs(s AppSettings, candidateSNIs []string) []string {
 	return out
 }
 
+func measureByeDPIStrategySpeedMbps(ctx context.Context, s AppSettings, preset ByeDPIStrategyPreset, sni string, forceSNI bool) (float64, error) {
+	info := DiscoverByeDPI(s)
+	if !info.Found || info.CiadpiPath == "" {
+		return 0, fmt.Errorf("ciadpi.exe не найден")
+	}
+	sni = normalizeByeDPISNI(sni)
+	rawArgs := preset.Args
+	if forceSNI && !preset.UsesSNI {
+		rawArgs = strings.TrimSpace(rawArgs) + " -n {sni} -Qr"
+	}
+
+	testPort := DefaultByeDPITesterPort
+	cmd, _, _, err := startByeDPIProcess(info.CiadpiPath, info.ResolvedDir, rawArgs, sni, testPort)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+
+	socksAddr := fmt.Sprintf("127.0.0.1:%d", testPort)
+	if !waitForLocalTCPPort(socksAddr, 1000*time.Millisecond) {
+		return 0, fmt.Errorf("ciadpi.exe завершился сразу после запуска")
+	}
+
+	dialer := byedpiSocksDialer{socksAddr: socksAddr}
+	return measureDownloadSpeedMbps(ctx, dialer.DialContext), nil
+}
+
 func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs []string, forceSNI bool) ([]ZapretStrategyTestReport, error) {
 	if !byedpiTester.running.CompareAndSwap(false, true) {
 		return nil, errors.New("тестирование стратегий ByeDPI уже запущено")
@@ -690,6 +722,10 @@ func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs 
 	s := app.store.LoadSettings()
 	snis := normalizeCandidateSNIs(s, candidateSNIs)
 	runBestBySNI := make(map[string]ByeDPISNITestResult)
+	presetByID := make(map[string]ByeDPIStrategyPreset, len(presets))
+	for _, p := range presets {
+		presetByID[p.ID] = p
+	}
 	var reports []ZapretStrategyTestReport
 	total := len(presets)
 	for i, preset := range presets {
@@ -778,13 +814,66 @@ func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs 
 		reports = append(reports, bestRep)
 		repCopy := bestRep
 		app.onBridgeEvent("byedpi_test_progress", ZapretTestProgress{
-			Running:         i+1 < total,
+			Running:         true,
 			CurrentStrategy: preset.ID,
 			CurrentIndex:    i + 1,
 			TotalStrategies: total,
 			Phase:           fmt.Sprintf("Завершено: %s (%d/%d%s)", preset.Name, bestRep.Summary.PassedChecks, bestRep.Summary.TotalChecks, sniNote),
 			LastReport:      &repCopy,
 		})
+	}
+
+	if ctx.Err() == nil && len(reports) > 0 {
+		curSettings := app.store.LoadSettings()
+		topN := normalizeSpeedTestTopN(curSettings.ByeDPISpeedTestTopN)
+		topIndices := selectTopReportIndicesForSpeedTest(reports, topN)
+		totalSpeed := len(topIndices)
+		for rankIdx, repIdx := range topIndices {
+			if ctx.Err() != nil {
+				break
+			}
+			rep := reports[repIdx]
+			preset, ok := presetByID[rep.Strategy]
+			if !ok {
+				continue
+			}
+			app.onBridgeEvent("byedpi_test_progress", ZapretTestProgress{
+				Running:         true,
+				CurrentStrategy: preset.ID,
+				CurrentIndex:    rankIdx + 1,
+				TotalStrategies: totalSpeed,
+				Phase:           fmt.Sprintf("Замер скорости ТОП-%d (%d из %d): %s...", totalSpeed, rankIdx+1, totalSpeed, preset.Name),
+			})
+
+			speedSNI := rep.TestedSNI
+			if speedSNI == "" && len(snis) > 0 {
+				speedSNI = snis[0]
+			}
+			speedMbps, err := measureByeDPIStrategySpeedMbps(ctx, s, preset, speedSNI, forceSNI)
+			if err != nil && errors.Is(err, context.Canceled) {
+				break
+			}
+			rep.Summary.SpeedMbps = speedMbps
+			rep = byedpiTester.saveReport(rep)
+			reports[repIdx] = rep
+
+			sniNote := ""
+			if rep.TestedSNI != "" {
+				sniNote = fmt.Sprintf(", SNI: %s", rep.TestedSNI)
+			}
+			app.onBridgeEvent("log", "INFO", fmt.Sprintf("[ByeDPI Скорость] %s (ТОП %d/%d): ↓ %.1f Мбит/с (успешно %d/%d, пинг %d мс%s)",
+				preset.Name, rankIdx+1, totalSpeed, speedMbps, rep.Summary.PassedChecks, rep.Summary.TotalChecks, rep.Summary.AvgPingMs, sniNote))
+
+			repCopy := rep
+			app.onBridgeEvent("byedpi_test_progress", ZapretTestProgress{
+				Running:         rankIdx+1 < totalSpeed,
+				CurrentStrategy: preset.ID,
+				CurrentIndex:    rankIdx + 1,
+				TotalStrategies: totalSpeed,
+				Phase:           fmt.Sprintf("Скорость %s: ↓ %.1f Мбит/с (%d из %d)", preset.Name, speedMbps, rankIdx+1, totalSpeed),
+				LastReport:      &repCopy,
+			})
+		}
 	}
 
 	allSum := byedpiTester.getSummaries()
@@ -798,7 +887,7 @@ func executeByeDPITests(app *App, presets []ByeDPIStrategyPreset, candidateSNIs 
 		Running:         false,
 		CurrentIndex:    len(reports),
 		TotalStrategies: total,
-		Phase:           "Тестирование ByeDPI завершено",
+		Phase:           "Тестирование и замер скорости ByeDPI завершены",
 	})
 	return reports, nil
 }

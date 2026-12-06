@@ -6,16 +6,165 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const DefaultSpeedTestTopN = 5
+
+func normalizeSpeedTestTopN(n int) int {
+	if n <= 0 {
+		return DefaultSpeedTestTopN
+	}
+	if n > 100 {
+		return 100
+	}
+	return n
+}
+
+var speedTestDownloadEndpoints = []string{
+	"https://speed.cloudflare.com/__down?bytes=15000000",
+	"https://speed.cloudflare.com/__down?bytes=10000000",
+	"https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js",
+	"https://ajax.googleapis.com/ajax/libs/threejs/r84/three.min.js",
+	"https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js",
+}
+
+// measureDownloadSpeedMbps runs a bounded ~2.8s multi-stream HTTPS download benchmark through
+// the provided dialFn (either direct physical NIC for Zapret or SOCKS5 dialer for ByeDPI)
+// and returns the measured throughput in Mbit/s rounded to 0.1.
+func measureDownloadSpeedMbps(ctx context.Context, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) float64 {
+	if dialFn == nil {
+		dialFn = dialDirectPhysical
+	}
+
+	benchCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			cCtx, cCancel := context.WithTimeout(dCtx, 2500*time.Millisecond)
+			defer cCancel()
+			return dialFn(cCtx, network, addr)
+		},
+		TLSHandshakeTimeout:   2500 * time.Millisecond,
+		ResponseHeaderTimeout: 2500 * time.Millisecond,
+		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+	}
+
+	var totalBytes atomic.Int64
+	var firstByteOnce sync.Once
+	var transferStart time.Time
+	var transferMu sync.Mutex
+
+	markFirstByte := func() {
+		firstByteOnce.Do(func() {
+			transferMu.Lock()
+			transferStart = time.Now()
+			transferMu.Unlock()
+			go func() {
+				timer := time.NewTimer(2800 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					cancel()
+				case <-benchCtx.Done():
+				}
+			}()
+		})
+	}
+
+	workerURLs := [][]string{
+		{speedTestDownloadEndpoints[0], speedTestDownloadEndpoints[2], speedTestDownloadEndpoints[3]},
+		{speedTestDownloadEndpoints[1], speedTestDownloadEndpoints[3], speedTestDownloadEndpoints[4]},
+		{speedTestDownloadEndpoints[2], speedTestDownloadEndpoints[4], speedTestDownloadEndpoints[0]},
+	}
+
+	var wg sync.WaitGroup
+	for _, urls := range workerURLs {
+		wg.Add(1)
+		go func(uList []string) {
+			defer wg.Done()
+			buf := make([]byte, 32*1024)
+			for _, targetURL := range uList {
+				if benchCtx.Err() != nil {
+					return
+				}
+				req, err := http.NewRequestWithContext(benchCtx, http.MethodGet, targetURL, nil)
+				if err != nil {
+					continue
+				}
+				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+				req.Header.Set("Cache-Control", "no-cache")
+
+				resp, err := client.Do(req)
+				if err != nil {
+					continue
+				}
+				if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+					_ = resp.Body.Close()
+					continue
+				}
+
+				for {
+					n, rErr := resp.Body.Read(buf)
+					if n > 0 {
+						markFirstByte()
+						totalBytes.Add(int64(n))
+					}
+					if rErr != nil {
+						if errors.Is(rErr, io.EOF) {
+							break
+						}
+						break
+					}
+					if benchCtx.Err() != nil {
+						break
+					}
+				}
+				_ = resp.Body.Close()
+			}
+		}(urls)
+	}
+	wg.Wait()
+
+	bytesRead := totalBytes.Load()
+	transferMu.Lock()
+	started := transferStart
+	transferMu.Unlock()
+
+	if bytesRead <= 0 || started.IsZero() {
+		return 0
+	}
+
+	elapsed := time.Since(started)
+	if elapsed < 150*time.Millisecond {
+		elapsed = 150 * time.Millisecond
+	}
+	mbps := (float64(bytesRead) * 8.0) / (elapsed.Seconds() * 1_000_000.0)
+	rounded := math.Round(mbps*10) / 10
+	if rounded < 0.1 {
+		rounded = 0.1
+	}
+	return rounded
+}
 
 type zapretTestTarget struct {
 	Name       string
@@ -380,10 +529,33 @@ func syncReportSummariesLocked(summaries map[string]ZapretStrategySummary, repor
 	}
 }
 
+func isBetterStrategySummary(cand, cur ZapretStrategySummary) bool {
+	if cand.PassedChecks != cur.PassedChecks {
+		return cand.PassedChecks > cur.PassedChecks
+	}
+	if cand.SuccessRate != cur.SuccessRate {
+		return cand.SuccessRate > cur.SuccessRate
+	}
+	if cand.SpeedMbps > 0 && cur.SpeedMbps > 0 && math.Abs(cand.SpeedMbps-cur.SpeedMbps) >= 0.5 {
+		return cand.SpeedMbps > cur.SpeedMbps
+	}
+	candPing := cand.AvgPingMs
+	if candPing <= 0 {
+		candPing = 999999
+	}
+	curPing := cur.AvgPingMs
+	if curPing <= 0 {
+		curPing = 999999
+	}
+	if candPing != curPing {
+		return candPing < curPing
+	}
+	return cand.SpeedMbps > cur.SpeedMbps
+}
+
 func recomputeBestStrategyLocked(m map[string]ZapretStrategySummary) {
 	bestKey := ""
-	bestPassed := -1
-	bestPing := 999999
+	var bestVal ZapretStrategySummary
 
 	for k, s := range m {
 		s.Best = false
@@ -391,14 +563,9 @@ func recomputeBestStrategyLocked(m map[string]ZapretStrategySummary) {
 		if s.PassedChecks <= 0 {
 			continue
 		}
-		pingScore := s.AvgPingMs
-		if pingScore <= 0 {
-			pingScore = 999999
-		}
-		if s.PassedChecks > bestPassed || (s.PassedChecks == bestPassed && pingScore < bestPing) {
-			bestPassed = s.PassedChecks
-			bestPing = pingScore
+		if bestKey == "" || isBetterStrategySummary(s, bestVal) {
 			bestKey = k
+			bestVal = s
 		}
 	}
 	if bestKey != "" {
@@ -612,6 +779,61 @@ func runSingleZapretStrategyTest(ctx context.Context, customDir, strategy string
 	return report, nil
 }
 
+func measureZapretStrategySpeedMbps(ctx context.Context, customDir, strategy string) (float64, error) {
+	info := DiscoverZapret(customDir, strategy)
+	if !info.Found || info.ResolvedDir == "" {
+		return 0, fmt.Errorf("папка Zapret не найдена")
+	}
+	chosen := pickZapretStrategy(info.Strategies, strategy)
+	if err := zapret.Start(customDir, chosen, false, nil, nil); err != nil {
+		return 0, err
+	}
+	defer zapret.Stop()
+
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-time.After(750 * time.Millisecond):
+	}
+	if !zapret.IsRunning() {
+		return 0, fmt.Errorf("стратегия %s завершилась сразу после старта", chosen)
+	}
+	return measureDownloadSpeedMbps(ctx, dialDirectPhysical), nil
+}
+
+func selectTopReportIndicesForSpeedTest(reports []ZapretStrategyTestReport, topN int) []int {
+	topN = normalizeSpeedTestTopN(topN)
+	var eligible []int
+	for i, r := range reports {
+		if r.Summary.PassedChecks > 0 {
+			eligible = append(eligible, i)
+		}
+	}
+	sort.SliceStable(eligible, func(a, b int) bool {
+		sa := reports[eligible[a]].Summary
+		sb := reports[eligible[b]].Summary
+		if sa.PassedChecks != sb.PassedChecks {
+			return sa.PassedChecks > sb.PassedChecks
+		}
+		if sa.SuccessRate != sb.SuccessRate {
+			return sa.SuccessRate > sb.SuccessRate
+		}
+		pa := sa.AvgPingMs
+		if pa <= 0 {
+			pa = 999999
+		}
+		pb := sb.AvgPingMs
+		if pb <= 0 {
+			pb = 999999
+		}
+		return pa < pb
+	})
+	if len(eligible) > topN {
+		eligible = eligible[:topN]
+	}
+	return eligible
+}
+
 func executeZapretTests(app *App, strategies []string) ([]ZapretStrategyTestReport, error) {
 	if !zapretTester.running.CompareAndSwap(false, true) {
 		return nil, errors.New("тестирование стратегий уже запущено")
@@ -680,13 +902,55 @@ func executeZapretTests(app *App, strategies []string) ([]ZapretStrategyTestRepo
 		reports = append(reports, rep)
 		repCopy := rep
 		app.onBridgeEvent("zapret_test_progress", ZapretTestProgress{
-			Running:         i+1 < total,
+			Running:         true,
 			CurrentStrategy: st,
 			CurrentIndex:    i + 1,
 			TotalStrategies: total,
 			Phase:           fmt.Sprintf("Завершено: %s (%d/%d)", strings.TrimSuffix(st, ".bat"), rep.Summary.PassedChecks, rep.Summary.TotalChecks),
 			LastReport:      &repCopy,
 		})
+	}
+
+	if ctx.Err() == nil && len(reports) > 0 {
+		curSettings := app.store.LoadSettings()
+		topN := normalizeSpeedTestTopN(curSettings.ZapretSpeedTestTopN)
+		topIndices := selectTopReportIndicesForSpeedTest(reports, topN)
+		totalSpeed := len(topIndices)
+		for rankIdx, repIdx := range topIndices {
+			if ctx.Err() != nil {
+				break
+			}
+			rep := reports[repIdx]
+			shortName := strings.TrimSuffix(rep.Strategy, ".bat")
+			app.onBridgeEvent("zapret_test_progress", ZapretTestProgress{
+				Running:         true,
+				CurrentStrategy: rep.Strategy,
+				CurrentIndex:    rankIdx + 1,
+				TotalStrategies: totalSpeed,
+				Phase:           fmt.Sprintf("Замер скорости ТОП-%d (%d из %d): %s...", totalSpeed, rankIdx+1, totalSpeed, shortName),
+			})
+
+			speedMbps, err := measureZapretStrategySpeedMbps(ctx, s.ZapretDir, rep.Strategy)
+			if err != nil && errors.Is(err, context.Canceled) {
+				break
+			}
+			rep.Summary.SpeedMbps = speedMbps
+			rep = zapretTester.saveReport(rep)
+			reports[repIdx] = rep
+
+			app.onBridgeEvent("log", "INFO", fmt.Sprintf("[Zapret Скорость] %s (ТОП %d/%d): ↓ %.1f Мбит/с (успешно %d/%d, пинг %d мс)",
+				shortName, rankIdx+1, totalSpeed, speedMbps, rep.Summary.PassedChecks, rep.Summary.TotalChecks, rep.Summary.AvgPingMs))
+
+			repCopy := rep
+			app.onBridgeEvent("zapret_test_progress", ZapretTestProgress{
+				Running:         rankIdx+1 < totalSpeed,
+				CurrentStrategy: rep.Strategy,
+				CurrentIndex:    rankIdx + 1,
+				TotalStrategies: totalSpeed,
+				Phase:           fmt.Sprintf("Скорость %s: ↓ %.1f Мбит/с (%d из %d)", shortName, speedMbps, rankIdx+1, totalSpeed),
+				LastReport:      &repCopy,
+			})
+		}
 	}
 
 	allSum := zapretTester.getSummaries()
@@ -700,7 +964,7 @@ func executeZapretTests(app *App, strategies []string) ([]ZapretStrategyTestRepo
 		Running:         false,
 		CurrentIndex:    len(reports),
 		TotalStrategies: total,
-		Phase:           "Тестирование завершено",
+		Phase:           "Тестирование и замер скорости завершены",
 	})
 	return reports, nil
 }

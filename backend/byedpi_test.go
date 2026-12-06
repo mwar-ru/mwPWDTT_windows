@@ -297,3 +297,71 @@ func TestMergeByeByeDPIStrategiesAndSNIsAdditive(t *testing.T) {
 		t.Fatalf("expected idempotent second sync (0, 0), got addedStrats=%d addedSNIs=%v", addedStrats2, addedSNIs2)
 	}
 }
+
+func TestSpeedTestTopNSelectionAndRanking(t *testing.T) {
+	if got := normalizeSpeedTestTopN(0); got != DefaultSpeedTestTopN {
+		t.Fatalf("expected default %d for 0, got %d", DefaultSpeedTestTopN, got)
+	}
+	if got := normalizeSpeedTestTopN(3); got != 3 {
+		t.Fatalf("expected 3, got %d", got)
+	}
+	if got := normalizeSpeedTestTopN(250); got != 100 {
+		t.Fatalf("expected clamp to 100, got %d", got)
+	}
+
+	reports := []ZapretStrategyTestReport{
+		{
+			Strategy: "zero.bat",
+			Summary:  ZapretStrategySummary{Strategy: "zero.bat", PassedChecks: 0, TotalChecks: 16, SuccessRate: 0, AvgPingMs: 0},
+		},
+		{
+			Strategy: "mid.bat",
+			Summary:  ZapretStrategySummary{Strategy: "mid.bat", PassedChecks: 12, TotalChecks: 16, SuccessRate: 75, AvgPingMs: 110},
+		},
+		{
+			Strategy: "fast16.bat",
+			Summary:  ZapretStrategySummary{Strategy: "fast16.bat", PassedChecks: 16, TotalChecks: 16, SuccessRate: 100, AvgPingMs: 90},
+		},
+		{
+			Strategy: "slow16.bat",
+			Summary:  ZapretStrategySummary{Strategy: "slow16.bat", PassedChecks: 16, TotalChecks: 16, SuccessRate: 100, AvgPingMs: 160},
+		},
+		{
+			Strategy: "fourteen.bat",
+			Summary:  ZapretStrategySummary{Strategy: "fourteen.bat", PassedChecks: 14, TotalChecks: 16, SuccessRate: 87, AvgPingMs: 85},
+		},
+	}
+
+	top3 := selectTopReportIndicesForSpeedTest(reports, 3)
+	if len(top3) != 3 {
+		t.Fatalf("expected 3 indices for top3, got %v", top3)
+	}
+	if reports[top3[0]].Strategy != "fast16.bat" ||
+		reports[top3[1]].Strategy != "slow16.bat" ||
+		reports[top3[2]].Strategy != "fourteen.bat" {
+		t.Fatalf("unexpected top3 order: %s, %s, %s",
+			reports[top3[0]].Strategy, reports[top3[1]].Strategy, reports[top3[2]].Strategy)
+	}
+
+	// Verify speed-aware comparison: equal PassedChecks & SuccessRate prefers higher SpeedMbps
+	fasterDownload := ZapretStrategySummary{
+		Strategy:     "slow16.bat",
+		PassedChecks: 16,
+		TotalChecks:  16,
+		SuccessRate:  100,
+		AvgPingMs:    160,
+		SpeedMbps:    78.5,
+	}
+	slowerDownload := ZapretStrategySummary{
+		Strategy:     "fast16.bat",
+		PassedChecks: 16,
+		TotalChecks:  16,
+		SuccessRate:  100,
+		AvgPingMs:    90,
+		SpeedMbps:    24.0,
+	}
+	if !isBetterStrategySummary(fasterDownload, slowerDownload) {
+		t.Fatalf("expected higher SpeedMbps (78.5 > 24.0) to win when PassedChecks is equal")
+	}
+}
+
