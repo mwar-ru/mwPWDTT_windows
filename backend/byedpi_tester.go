@@ -334,6 +334,27 @@ func (bt *byedpiTesterState) saveReport(rep ZapretStrategyTestReport) ZapretStra
 	return rep
 }
 
+func (bt *byedpiTesterState) saveSummary(s ZapretStrategySummary) {
+	bt.mu.Lock()
+	if bt.summaries == nil {
+		bt.summaries = make(map[string]ZapretStrategySummary)
+	}
+	bt.summaries[s.Strategy] = s
+	recomputeBestStrategyLocked(bt.summaries)
+	syncReportSummariesLocked(bt.summaries, bt.reports)
+	if bt.cachePath != "" {
+		if data, err := json.MarshalIndent(bt.summaries, "", "  "); err == nil {
+			_ = os.WriteFile(bt.cachePath, data, 0o644)
+		}
+	}
+	sumSnap := cloneStrategySummaryMap(bt.summaries)
+	repSnap := cloneStrategyReportMap(bt.reports)
+	sniSnap := cloneSNISummaryMap(bt.sniSummaries)
+	bt.mu.Unlock()
+
+	bt.persistToStore(sumSnap, repSnap, sniSnap)
+}
+
 func (bt *byedpiTesterState) getSummaries() map[string]ZapretStrategySummary {
 	bt.mu.Lock()
 	defer bt.mu.Unlock()

@@ -145,7 +145,7 @@ func TestCheckUpdateReturnsCurrentVersionNotesAndReinstallAssets(t *testing.T) {
 
 func TestPostUpdateLaunchForcesVisibleWindowAndReturnsNotice(t *testing.T) {
 	tmpDir := t.TempDir()
-	st := &Store{dir: tmpDir}
+	st := &Store{baseDir: tmpDir}
 	_ = st.SaveSettings(AppSettings{
 		StartMinimized:      true,
 		LastRunningVersion:  "1.6.0-st.25",
@@ -174,7 +174,7 @@ func TestPostUpdateLaunchForcesVisibleWindowAndReturnsNotice(t *testing.T) {
 
 func TestTesterPersistsSummariesAndSNIResultsInConfigJSON(t *testing.T) {
 	tmpDir := t.TempDir()
-	st := &Store{dir: tmpDir}
+	st := &Store{baseDir: tmpDir}
 
 	bt := &byedpiTesterState{}
 	bt.initStore(st)
