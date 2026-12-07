@@ -708,7 +708,8 @@ func (a *App) SyncByeDPIWithByeByeDPI() (ByeDPISyncResult, error) {
 	var merged AppSettings
 	saveErr := a.store.UpdateSettings(func(st *AppSettings) {
 		st.ByeDPISyncedStrategies = base.ByeDPISyncedStrategies
-		st.ByeDPISyncedSNIs = base.ByeDPISyncedSNIs
+		st.ByeDPICustomSNIs = base.ByeDPICustomSNIs
+		st.ByeDPIRemovedSNIs = base.ByeDPIRemovedSNIs
 		merged = *st
 	})
 	if saveErr != nil {
