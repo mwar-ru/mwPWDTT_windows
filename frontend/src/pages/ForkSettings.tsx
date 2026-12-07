@@ -250,6 +250,7 @@ export default function ForkSettings() {
 
   const update = useCallback(<K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     setSettings(s => {
+      if (s[key] === value) return s;
       const next = { ...s, [key]: value };
       settingsStore.save(next);
       return next;
@@ -362,6 +363,15 @@ export default function ForkSettings() {
           latestVersion: prev?.latestVersion || localInfo.latestVersion,
           updateAvailable: prev?.updateAvailable ?? localInfo.updateAvailable,
         }));
+        if (localInfo.selected) {
+          update('byedpiStrategy', localInfo.selected);
+        }
+        if (localInfo.sni) {
+          update('byedpiSni', localInfo.sni);
+        }
+        if (localInfo.customDir !== undefined) {
+          update('byedpiDir', localInfo.customDir);
+        }
         if (localInfo.strategySort) {
           update('byedpiStrategySort', localInfo.strategySort as AppSettings['byedpiStrategySort']);
         }
@@ -820,8 +830,9 @@ export default function ForkSettings() {
   };
 
   const handleSelectByeDPIStrategy = async (stratId: string, overrideSni?: string) => {
-    const sumSni = overrideSni || byedpiSummaries[stratId]?.testedSni;
-    const nextSni = sumSni || settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
+    // Only change SNI when explicitly requested (e.g. "Apply best pair" button from test results);
+    // switching strategies manually always preserves the user's selected Fake SNI.
+    const nextSni = overrideSni || settings.byedpiSni || byedpiInfo?.sni || 'www.google.com';
     const ok = await saveByeDPIConfig(
       settings.byedpiDir || '',
       stratId,
@@ -832,7 +843,7 @@ export default function ForkSettings() {
     const list = byedpiInfo?.strategies || FALLBACK_BYEDPI_PRESETS;
     const found = list.find(s => s.id === stratId);
     toastStore.show(
-      sumSni
+      overrideSni
         ? `Стратегия ByeDPI применена: ${found?.name || stratId} (SNI: ${nextSni})`
         : `Стратегия ByeDPI применена: ${found?.name || stratId}`,
       2500,

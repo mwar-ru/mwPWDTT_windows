@@ -3,20 +3,43 @@ package backend
 import "sync"
 
 var (
-	trayStateMu       sync.Mutex
-	trayHandlerExecMu sync.Mutex
-	trayStateHandler  func(TrayState)
-	lastTrayState     *TrayState
-	proxyClientActive bool
+	trayStateMu        sync.Mutex
+	trayStateHandler   func(TrayState)
+	lastTrayState      *TrayState
+	proxyClientActive  bool
+	trayDispatchOnce   sync.Once
+	trayUpdateSignalCh = make(chan struct{}, 1)
 )
 
-func dispatchTrayState(fn func(TrayState), st TrayState) {
-	if fn == nil {
-		return
+func startTrayDispatcher() {
+	go func() {
+		for range trayUpdateSignalCh {
+			trayStateMu.Lock()
+			fn := trayStateHandler
+			var pending *TrayState
+			if lastTrayState != nil {
+				cp := *lastTrayState
+				cp.ProxyClientActive = proxyClientActive
+				pending = &cp
+			}
+			trayStateMu.Unlock()
+
+			if fn != nil && pending != nil {
+				fn(*pending)
+			}
+		}
+	}()
+}
+
+// scheduleTrayDispatch coalesces tray icon/menu updates into a single non-blocking
+// worker goroutine so Wails RPCs and SOCKS5 traffic never block when a Win32 tray
+// context menu is open.
+func scheduleTrayDispatch() {
+	trayDispatchOnce.Do(startTrayDispatcher)
+	select {
+	case trayUpdateSignalCh <- struct{}{}:
+	default:
 	}
-	trayHandlerExecMu.Lock()
-	defer trayHandlerExecMu.Unlock()
-	fn(st)
 }
 
 // InitTrayStateFromSettings seeds the initial tray state from persisted config.json
@@ -38,10 +61,12 @@ func InitTrayStateFromSettings(s AppSettings) {
 		ProxyClientActive: proxyClientActive,
 	}
 	lastTrayState = &initSt
-	fn := trayStateHandler
+	hasHandler := trayStateHandler != nil
 	trayStateMu.Unlock()
 
-	dispatchTrayState(fn, initSt)
+	if hasHandler {
+		scheduleTrayDispatch()
+	}
 }
 
 // SetTrayStateHandler registers a callback (used by main_windows.go) that updates
@@ -49,16 +74,11 @@ func InitTrayStateFromSettings(s AppSettings) {
 func SetTrayStateHandler(fn func(TrayState)) {
 	trayStateMu.Lock()
 	trayStateHandler = fn
-	var pending *TrayState
-	if lastTrayState != nil {
-		cp := *lastTrayState
-		cp.ProxyClientActive = proxyClientActive
-		pending = &cp
-	}
+	hasState := lastTrayState != nil
 	trayStateMu.Unlock()
 
-	if fn != nil && pending != nil {
-		dispatchTrayState(fn, *pending)
+	if fn != nil && hasState {
+		scheduleTrayDispatch()
 	}
 }
 
@@ -68,10 +88,12 @@ func (a *App) UpdateTrayState(st TrayState) {
 	st.ProxyClientActive = proxyClientActive
 	cp := st
 	lastTrayState = &cp
-	fn := trayStateHandler
+	hasHandler := trayStateHandler != nil
 	trayStateMu.Unlock()
 
-	dispatchTrayState(fn, st)
+	if hasHandler {
+		scheduleTrayDispatch()
+	}
 }
 
 // SetProxyClientActive updates whether an external SOCKS5 client (e.g. mihomo) is
@@ -83,17 +105,14 @@ func SetProxyClientActive(active bool) {
 		return
 	}
 	proxyClientActive = active
-	var pending *TrayState
+	hasWork := trayStateHandler != nil && lastTrayState != nil
 	if lastTrayState != nil {
 		lastTrayState.ProxyClientActive = active
-		cp := *lastTrayState
-		pending = &cp
 	}
-	fn := trayStateHandler
 	trayStateMu.Unlock()
 
-	if fn != nil && pending != nil {
-		dispatchTrayState(fn, *pending)
+	if hasWork {
+		scheduleTrayDispatch()
 	}
 }
 
@@ -104,9 +123,9 @@ func (a *App) GetStartMinimized() bool {
 
 // SetStartMinimized persists the start-minimized-to-tray preference in config.json.
 func (a *App) SetStartMinimized(v bool) error {
-	settings := a.store.LoadSettings()
-	settings.StartMinimized = v
-	return a.store.SaveSettings(settings)
+	return a.store.UpdateSettings(func(settings *AppSettings) {
+		settings.StartMinimized = v
+	})
 }
 
 // ShouldStartHidden is read by main_windows.go before wails.Run creates the window.
@@ -133,25 +152,16 @@ func (a *App) GetSavedWindowState(defaultW, defaultH, minW, minH int) (width, he
 	return w, h, s.WindowMaximised
 }
 
-// SaveWindowState persists the current window dimensions and maximised flag into config.json.
+// SaveWindowState persists the current window dimensions and maximised flag into config.json atomically.
 func (a *App) SaveWindowState(width, height int, maximised bool) {
 	if a == nil || a.store == nil {
 		return
 	}
-	s := a.store.LoadSettings()
-	changed := false
-	if width >= 800 && width <= 7680 && height >= 550 && height <= 4320 {
-		if s.WindowWidth != width || s.WindowHeight != height {
+	_ = a.store.UpdateSettings(func(s *AppSettings) {
+		if width >= 800 && width <= 7680 && height >= 550 && height <= 4320 {
 			s.WindowWidth = width
 			s.WindowHeight = height
-			changed = true
 		}
-	}
-	if s.WindowMaximised != maximised {
 		s.WindowMaximised = maximised
-		changed = true
-	}
-	if changed {
-		_ = a.store.SaveSettings(s)
-	}
+	})
 }

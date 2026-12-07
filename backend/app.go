@@ -10,7 +10,7 @@ import (
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const Version = "1.6.0-st.27"
+const Version = "1.6.0-st.28"
 
 // App — главный объект приложения.
 // Wails привязывает его методы к frontend через Bind().
@@ -214,9 +214,9 @@ func (a *App) GetAutoStart() bool {
 }
 
 func (a *App) SetAutoStart(v bool) error {
-	settings := a.store.LoadSettings()
-	settings.AutoStart = v
-	a.store.SaveSettings(settings)
+	_ = a.store.UpdateSettings(func(settings *AppSettings) {
+		settings.AutoStart = v
+	})
 	return setAutoStart(v)
 }
 
@@ -225,9 +225,9 @@ func (a *App) GetObfsMode() string {
 }
 
 func (a *App) SetObfsMode(mode string) error {
-	settings := a.store.LoadSettings()
-	settings.ObfsMode = mode
-	return a.store.SaveSettings(settings)
+	return a.store.UpdateSettings(func(settings *AppSettings) {
+		settings.ObfsMode = mode
+	})
 }
 
 func (a *App) GetObfsAccepted() bool {
@@ -235,9 +235,9 @@ func (a *App) GetObfsAccepted() bool {
 }
 
 func (a *App) SetObfsAccepted(v bool) error {
-	settings := a.store.LoadSettings()
-	settings.ObfsAccepted = v
-	return a.store.SaveSettings(settings)
+	return a.store.UpdateSettings(func(settings *AppSettings) {
+		settings.ObfsAccepted = v
+	})
 }
 
 // ═══════════════════════════════════════════════════
@@ -471,13 +471,24 @@ func (a *App) OpenByeDPIReleasesPage() {
 
 func (a *App) SetByeDPIConfig(customDir, strategy, sni string, systemProxy bool) (ByeDPIInfo, error) {
 	a.ensureByeDPITesterInit()
-	s := a.store.LoadSettings()
-	s.ByeDPIDir = strings.TrimSpace(customDir)
-	s.ByeDPIStrategy = strings.TrimSpace(strategy)
-	s.ByeDPISNI = normalizeByeDPISNI(sni)
-	sysProxy := systemProxy
-	s.ByeDPISystemProxy = &sysProxy
-	err := a.store.SaveSettings(s)
+	cleanDir := strings.TrimSpace(customDir)
+	cleanStrat := strings.TrimSpace(strategy)
+	cleanSNI := strings.TrimSpace(strings.Trim(sni, "\"'"))
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ByeDPIDir = cleanDir
+		if cleanStrat != "" {
+			st.ByeDPIStrategy = cleanStrat
+		}
+		if cleanSNI != "" {
+			st.ByeDPISNI = normalizeByeDPISNI(cleanSNI)
+		} else if strings.TrimSpace(st.ByeDPISNI) == "" {
+			st.ByeDPISNI = DefaultByeDPISNI
+		}
+		sysProxy := systemProxy
+		st.ByeDPISystemProxy = &sysProxy
+		s = *st
+	})
 	info := DiscoverByeDPI(s)
 	if err != nil {
 		return info, err
@@ -505,25 +516,27 @@ func (a *App) SaveByeDPICustomStrategy(id, name, args string) (ByeDPIInfo, error
 		id = fmt.Sprintf("custom_%d", time.Now().UnixMilli())
 	}
 
-	s := a.store.LoadSettings()
-	updated := false
-	for i := range s.ByeDPICustomStrategies {
-		if s.ByeDPICustomStrategies[i].ID == id {
-			s.ByeDPICustomStrategies[i].Name = name
-			s.ByeDPICustomStrategies[i].Args = args
-			updated = true
-			break
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		updated := false
+		for i := range st.ByeDPICustomStrategies {
+			if st.ByeDPICustomStrategies[i].ID == id {
+				st.ByeDPICustomStrategies[i].Name = name
+				st.ByeDPICustomStrategies[i].Args = args
+				updated = true
+				break
+			}
 		}
-	}
-	if !updated {
-		s.ByeDPICustomStrategies = append([]ByeDPICustomStrategy{{
-			ID:   id,
-			Name: name,
-			Args: args,
-		}}, s.ByeDPICustomStrategies...)
-	}
-	s.ByeDPIStrategy = id
-	err := a.store.SaveSettings(s)
+		if !updated {
+			st.ByeDPICustomStrategies = append([]ByeDPICustomStrategy{{
+				ID:   id,
+				Name: name,
+				Args: args,
+			}}, st.ByeDPICustomStrategies...)
+		}
+		st.ByeDPIStrategy = id
+		s = *st
+	})
 	info := DiscoverByeDPI(s)
 	if err != nil {
 		return info, err
@@ -539,19 +552,22 @@ func (a *App) SaveByeDPICustomStrategy(id, name, args string) (ByeDPIInfo, error
 func (a *App) DeleteByeDPICustomStrategy(id string) (ByeDPIInfo, error) {
 	a.ensureByeDPITesterInit()
 	id = strings.TrimSpace(id)
-	s := a.store.LoadSettings()
-	var filtered []ByeDPICustomStrategy
-	for _, c := range s.ByeDPICustomStrategies {
-		if c.ID != id {
-			filtered = append(filtered, c)
+	var s AppSettings
+	wasSelected := false
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		var filtered []ByeDPICustomStrategy
+		for _, c := range st.ByeDPICustomStrategies {
+			if c.ID != id {
+				filtered = append(filtered, c)
+			}
 		}
-	}
-	s.ByeDPICustomStrategies = filtered
-	wasSelected := s.ByeDPIStrategy == id
-	if wasSelected {
-		s.ByeDPIStrategy = DefaultByeDPIStrategyID
-	}
-	err := a.store.SaveSettings(s)
+		st.ByeDPICustomStrategies = filtered
+		wasSelected = st.ByeDPIStrategy == id
+		if wasSelected {
+			st.ByeDPIStrategy = DefaultByeDPIStrategyID
+		}
+		s = *st
+	})
 	info := DiscoverByeDPI(s)
 	if err != nil {
 		return info, err
@@ -571,39 +587,41 @@ func (a *App) AddByeDPISNI(sni string) (ByeDPIInfo, error) {
 		return a.GetByeDPIInfo(), fmt.Errorf("SNI не может быть пустым")
 	}
 
-	s := a.store.LoadSettings()
-	if len(s.ByeDPIRemovedSNIs) > 0 {
-		var keepRemoved []string
-		for _, rem := range s.ByeDPIRemovedSNIs {
-			if !strings.EqualFold(strings.TrimSpace(rem), sni) {
-				keepRemoved = append(keepRemoved, rem)
+	var s AppSettings
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		if len(st.ByeDPIRemovedSNIs) > 0 {
+			var keepRemoved []string
+			for _, rem := range st.ByeDPIRemovedSNIs {
+				if !strings.EqualFold(strings.TrimSpace(rem), sni) {
+					keepRemoved = append(keepRemoved, rem)
+				}
 			}
+			st.ByeDPIRemovedSNIs = keepRemoved
 		}
-		s.ByeDPIRemovedSNIs = keepRemoved
-	}
 
-	inDefaults := false
-	for _, def := range defaultByeDPISNIPresets {
-		if strings.EqualFold(def, sni) {
-			inDefaults = true
-			break
-		}
-	}
-	if !inDefaults {
-		inCustom := false
-		for _, cu := range s.ByeDPICustomSNIs {
-			if strings.EqualFold(strings.TrimSpace(cu), sni) {
-				inCustom = true
+		inDefaults := false
+		for _, def := range defaultByeDPISNIPresets {
+			if strings.EqualFold(def, sni) {
+				inDefaults = true
 				break
 			}
 		}
-		if !inCustom {
-			s.ByeDPICustomSNIs = append(s.ByeDPICustomSNIs, sni)
+		if !inDefaults {
+			inCustom := false
+			for _, cu := range st.ByeDPICustomSNIs {
+				if strings.EqualFold(strings.TrimSpace(cu), sni) {
+					inCustom = true
+					break
+				}
+			}
+			if !inCustom {
+				st.ByeDPICustomSNIs = append(st.ByeDPICustomSNIs, sni)
+			}
 		}
-	}
 
-	s.ByeDPISNI = sni
-	err := a.store.SaveSettings(s)
+		st.ByeDPISNI = sni
+		s = *st
+	})
 	info := DiscoverByeDPI(s)
 	if err != nil {
 		return info, err
@@ -623,48 +641,49 @@ func (a *App) DeleteByeDPISNI(sni string) (ByeDPIInfo, error) {
 		return a.GetByeDPIInfo(), nil
 	}
 
-	s := a.store.LoadSettings()
-	var keepCustom []string
-	for _, cu := range s.ByeDPICustomSNIs {
-		if !strings.EqualFold(strings.TrimSpace(cu), sni) {
-			keepCustom = append(keepCustom, cu)
+	var s AppSettings
+	sniChanged := false
+	err := a.store.UpdateSettings(func(st *AppSettings) {
+		var keepCustom []string
+		for _, cu := range st.ByeDPICustomSNIs {
+			if !strings.EqualFold(strings.TrimSpace(cu), sni) {
+				keepCustom = append(keepCustom, cu)
+			}
 		}
-	}
-	s.ByeDPICustomSNIs = keepCustom
+		st.ByeDPICustomSNIs = keepCustom
 
-	isDefault := false
-	for _, def := range defaultByeDPISNIPresets {
-		if strings.EqualFold(def, sni) {
-			isDefault = true
-			break
-		}
-	}
-	if isDefault {
-		alreadyRemoved := false
-		for _, rem := range s.ByeDPIRemovedSNIs {
-			if strings.EqualFold(strings.TrimSpace(rem), sni) {
-				alreadyRemoved = true
+		isDefault := false
+		for _, def := range defaultByeDPISNIPresets {
+			if strings.EqualFold(def, sni) {
+				isDefault = true
 				break
 			}
 		}
-		if !alreadyRemoved {
-			s.ByeDPIRemovedSNIs = append(s.ByeDPIRemovedSNIs, sni)
+		if isDefault {
+			alreadyRemoved := false
+			for _, rem := range st.ByeDPIRemovedSNIs {
+				if strings.EqualFold(strings.TrimSpace(rem), sni) {
+					alreadyRemoved = true
+					break
+				}
+			}
+			if !alreadyRemoved {
+				st.ByeDPIRemovedSNIs = append(st.ByeDPIRemovedSNIs, sni)
+			}
 		}
-	}
 
-	sniChanged := false
-	if strings.EqualFold(strings.TrimSpace(s.ByeDPISNI), sni) {
-		sniChanged = true
-		s.ByeDPISNI = ""
-		remaining := buildByeDPISNIList(s)
-		if len(remaining) > 0 {
-			s.ByeDPISNI = remaining[0]
-		} else {
-			s.ByeDPISNI = DefaultByeDPISNI
+		if strings.EqualFold(strings.TrimSpace(st.ByeDPISNI), sni) {
+			sniChanged = true
+			st.ByeDPISNI = ""
+			remaining := buildByeDPISNIList(*st)
+			if len(remaining) > 0 {
+				st.ByeDPISNI = remaining[0]
+			} else {
+				st.ByeDPISNI = DefaultByeDPISNI
+			}
 		}
-	}
-
-	err := a.store.SaveSettings(s)
+		s = *st
+	})
 	info := DiscoverByeDPI(s)
 	if err != nil {
 		return info, err
@@ -679,17 +698,23 @@ func (a *App) DeleteByeDPISNI(sni string) (ByeDPIInfo, error) {
 
 func (a *App) SyncByeDPIWithByeByeDPI() (ByeDPISyncResult, error) {
 	a.ensureByeDPITesterInit()
-	s := a.store.LoadSettings()
-	res, err := SyncByeDPIFromGitHub(&s, func(level, msg string) {
+	base := a.store.LoadSettings()
+	res, err := SyncByeDPIFromGitHub(&base, func(level, msg string) {
 		a.onBridgeEvent("log", level, msg)
 	})
 	if err != nil {
 		return res, err
 	}
-	if saveErr := a.store.SaveSettings(s); saveErr != nil {
+	var merged AppSettings
+	saveErr := a.store.UpdateSettings(func(st *AppSettings) {
+		st.ByeDPISyncedStrategies = base.ByeDPISyncedStrategies
+		st.ByeDPISyncedSNIs = base.ByeDPISyncedSNIs
+		merged = *st
+	})
+	if saveErr != nil {
 		return res, saveErr
 	}
-	res.Info = DiscoverByeDPI(s)
+	res.Info = DiscoverByeDPI(merged)
 	return res, nil
 }
 

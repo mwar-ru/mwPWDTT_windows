@@ -33,6 +33,8 @@ var trayIcon []byte
 //go:embed assets/wintun.dll
 var wintunDLL []byte
 
+const mainWindowTitle = "mwPWDTT_windows"
+
 var (
 	trayReady    atomic.Bool
 	trayStopping atomic.Bool
@@ -44,8 +46,12 @@ var (
 	domReady              atomic.Bool
 	domReadyCh            = make(chan struct{})
 	domReadyOnce          sync.Once
-	showWinReqCh          = make(chan string, 1)
 	restoreMaxOnFirstShow atomic.Bool
+	restoreGuardUntil     atomic.Int64 // UnixNano: prevents hideMinimisedWindow from racing with a restore
+
+	showWinPendingMu  sync.Mutex
+	showWinPendingNav string
+	showWinSig        = make(chan struct{}, 1)
 
 	winStateMu     sync.Mutex
 	trackedWinW    = 900
@@ -67,16 +73,13 @@ func initWindowTracker(w, h int, maximised, deferMaximise bool) {
 	restoreMaxOnFirstShow.Store(deferMaximise)
 }
 
-func sampleAndMaybeSaveWindowState(ctx context.Context, app *backend.App, forceFlush bool) {
+func sampleAndMaybeSaveWindowState(app *backend.App, forceFlush bool) {
 	if app == nil || !domReady.Load() {
 		return
 	}
-	if !wailsruntime.WindowIsMinimised(ctx) && isMainWindowVisible("mwPWDTT_windows") {
-		isMax := wailsruntime.WindowIsMaximised(ctx)
-		w, h := 0, 0
-		if !isMax {
-			w, h = wailsruntime.WindowGetSize(ctx)
-		}
+	// Pure non-blocking Win32 query (zero Wails InvokeSync calls from background loop)
+	_, visible, iconic, isMax, w, h := getMainWindowMetrics(mainWindowTitle)
+	if visible && !iconic {
 		winStateMu.Lock()
 		if !isMax && w >= 800 && w <= 7680 && h >= 550 && h <= 4320 {
 			if trackedWinW != w || trackedWinH != h {
@@ -95,7 +98,7 @@ func sampleAndMaybeSaveWindowState(ctx context.Context, app *backend.App, forceF
 	}
 
 	winStateMu.Lock()
-	shouldSave := winStateDirty && (forceFlush || time.Since(winLastChanged) >= 500*time.Millisecond)
+	shouldSave := winStateDirty && (forceFlush || time.Since(winLastChanged) >= 600*time.Millisecond)
 	wToSave, hToSave, maxToSave := trackedWinW, trackedWinH, trackedWinMax
 	if shouldSave {
 		winStateDirty = false
@@ -127,35 +130,76 @@ func waitDomReadyOrTimeout(maxWait time.Duration) {
 	}
 }
 
-func showMainWindowNow(ctx context.Context, navigateTo string) {
-	waitDomReadyOrTimeout(1500 * time.Millisecond)
-	wailsruntime.WindowUnminimise(ctx)
-	wailsruntime.WindowShow(ctx)
-	if restoreMaxOnFirstShow.CompareAndSwap(true, false) {
-		wailsruntime.WindowMaximise(ctx)
-	}
-	wailsruntime.WindowSetAlwaysOnTop(ctx, true)
-	wailsruntime.WindowSetAlwaysOnTop(ctx, false)
-	bringMainWindowToFront("mwPWDTT_windows")
-	if navigateTo != "" {
-		wailsruntime.EventsEmit(ctx, "tray:navigate", navigateTo)
+func runWithTimeout(timeout time.Duration, fn func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 
-// requestShowMainWindow queues a non-blocking window restore request so that
-// systray's Win32 message thread never blocks or freezes if clicked right at startup.
-func requestShowMainWindow(navigateTo string) {
-	select {
-	case showWinReqCh <- navigateTo:
-	default:
-		if navigateTo != "" {
-			go func() {
-				select {
-				case showWinReqCh <- navigateTo:
-				case <-time.After(300 * time.Millisecond):
-				}
-			}()
+func showMainWindowNow(ctx context.Context, navigateTo string) {
+	// Extend restore guard so hideMinimisedWindow never races with unminimise/show
+	restoreGuardUntil.Store(time.Now().Add(1800 * time.Millisecond).UnixNano())
+	waitDomReadyOrTimeout(1200 * time.Millisecond)
+
+	// Immediate non-blocking Win32 restore pass
+	bringMainWindowToFront(mainWindowTitle)
+
+	// Bounded Wails runtime restore (cannot wedge worker even if WebView2 UI thread is temporarily busy)
+	runWithTimeout(1200*time.Millisecond, func() {
+		wailsruntime.WindowUnminimise(ctx)
+		wailsruntime.WindowShow(ctx)
+		if restoreMaxOnFirstShow.CompareAndSwap(true, false) {
+			wailsruntime.WindowMaximise(ctx)
 		}
+	})
+
+	// Second Win32 bring-to-front + off-screen rescue after Wails updates its internal state
+	bringMainWindowToFront(mainWindowTitle)
+
+	// Self-healing verification: if Windows/DWM kept the window iconic or hidden during animation, nudge again
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		if trayStopping.Load() {
+			return
+		}
+		if !isMainWindowVisible(mainWindowTitle) || isMainWindowIconic(mainWindowTitle) {
+			restoreGuardUntil.Store(time.Now().Add(1200 * time.Millisecond).UnixNano())
+			bringMainWindowToFront(mainWindowTitle)
+		}
+	}()
+
+	if navigateTo != "" {
+		go func(path string) {
+			waitDomReadyOrTimeout(1500 * time.Millisecond)
+			wailsruntime.EventsEmit(ctx, "tray:navigate", path)
+		}(navigateTo)
+	}
+}
+
+// requestShowMainWindow arms the restore guard, nudges the Win32 HWND immediately via
+// non-blocking ShowWindowAsync, and coalesces the request for the restore worker so
+// systray's Win32 message thread can never block or drop clicks.
+func requestShowMainWindow(navigateTo string) {
+	restoreGuardUntil.Store(time.Now().Add(1800 * time.Millisecond).UnixNano())
+	nudgeMainWindowVisible(mainWindowTitle)
+
+	showWinPendingMu.Lock()
+	if navigateTo != "" {
+		showWinPendingNav = navigateTo
+	}
+	showWinPendingMu.Unlock()
+
+	select {
+	case showWinSig <- struct{}{}:
+	default:
 	}
 }
 
@@ -165,7 +209,11 @@ func startShowWindowWorker(ctx context.Context) {
 			select {
 			case <-trayStop:
 				return
-			case nav := <-showWinReqCh:
+			case <-showWinSig:
+				showWinPendingMu.Lock()
+				nav := showWinPendingNav
+				showWinPendingNav = ""
+				showWinPendingMu.Unlock()
 				showMainWindowNow(ctx, nav)
 			}
 		}
@@ -192,7 +240,7 @@ func startTray(ctx context.Context, app *backend.App) {
 		trayIcons := backend.BuildTrayIcons(appIcon, trayIcon)
 		currentIconVariant := backend.TrayIconIdle
 		systray.SetIcon(trayIcons[currentIconVariant])
-		systray.SetTooltip("mwPWDTT_windows")
+		systray.SetTooltip(mainWindowTitle)
 
 		// Левый клик / двойной клик — асинхронно разворачиваем окно без блокировки потока трея
 		systray.SetOnClick(func(systray.IMenu) { requestShowMainWindow("") })
@@ -242,7 +290,7 @@ func startTray(ctx context.Context, app *backend.App) {
 		trayReady.Store(true)
 
 		backend.SetTrayStateHandler(func(st backend.TrayState) {
-			if !trayReady.Load() {
+			if !trayReady.Load() || trayStopping.Load() {
 				return
 			}
 			flushNativeMenuTheme()
@@ -335,18 +383,32 @@ func startTray(ctx context.Context, app *backend.App) {
 
 func hideMinimisedWindow(ctx context.Context, app *backend.App) {
 	waitDomReadyOrTimeout(2000 * time.Millisecond)
-	ticker := time.NewTicker(200 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-trayStop:
 			return
 		case <-ticker.C:
-			if trayReady.Load() && domReady.Load() && wailsruntime.WindowIsMinimised(ctx) {
-				wailsruntime.WindowHide(ctx)
+			if !trayReady.Load() || !domReady.Load() || trayStopping.Load() {
 				continue
 			}
-			sampleAndMaybeSaveWindowState(ctx, app, false)
+			// Never hide while a restore from tray / second instance is in progress.
+			if time.Now().UnixNano() < restoreGuardUntil.Load() {
+				continue
+			}
+			// Use pure non-blocking Win32 queries: hide ONLY once when transitioning
+			// from visible+iconic -> hidden, so we never spam WindowHide while hidden in tray.
+			_, visible, iconic, _, _, _ := getMainWindowMetrics(mainWindowTitle)
+			if visible && iconic {
+				runWithTimeout(800*time.Millisecond, func() {
+					wailsruntime.WindowHide(ctx)
+				})
+				continue
+			}
+			if visible && !iconic {
+				sampleAndMaybeSaveWindowState(app, false)
+			}
 		}
 	}
 }
@@ -379,7 +441,7 @@ func main() {
 	}
 
 	err := wails.Run(&options.App{
-		Title:            "mwPWDTT_windows",
+		Title:            mainWindowTitle,
 		Width:            initW,
 		Height:           initH,
 		MinWidth:         800,
@@ -408,11 +470,11 @@ func main() {
 			}
 		},
 		OnBeforeClose: func(ctx context.Context) (prevent bool) {
-			sampleAndMaybeSaveWindowState(ctx, app, true)
+			sampleAndMaybeSaveWindowState(app, true)
 			return false
 		},
 		OnShutdown: func(ctx context.Context) {
-			sampleAndMaybeSaveWindowState(ctx, app, true)
+			sampleAndMaybeSaveWindowState(app, true)
 			stopTray()
 			app.Shutdown(ctx)
 			splitTunnel.Shutdown(ctx)

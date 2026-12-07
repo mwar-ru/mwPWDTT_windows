@@ -215,3 +215,31 @@ func TestTesterPersistsSummariesAndSNIResultsInConfigJSON(t *testing.T) {
 	}
 }
 
+func TestSetByeDPIConfigPreservesSNIAndAtomicWindowSave(t *testing.T) {
+	tmpDir := t.TempDir()
+	st := &Store{baseDir: tmpDir}
+	app := &App{store: st}
+
+	if _, err := app.SetByeDPIConfig("", "bbdpi_05", "gosuslugi.ru", true); err != nil {
+		t.Fatalf("SetByeDPIConfig failed: %v", err)
+	}
+	// Calling SetByeDPIConfig with empty sni must preserve existing ByeDPISNI
+	if _, err := app.SetByeDPIConfig("", "bbdpi_07", "", true); err != nil {
+		t.Fatalf("SetByeDPIConfig empty sni failed: %v", err)
+	}
+	// Saving window state atomically must never revert ByeDPISNI or ByeDPIStrategy
+	app.SaveWindowState(1200, 760, false)
+
+	cfg := st.LoadSettings()
+	if cfg.ByeDPISNI != "gosuslugi.ru" {
+		t.Fatalf("expected ByeDPISNI preserved as gosuslugi.ru, got %q", cfg.ByeDPISNI)
+	}
+	if cfg.ByeDPIStrategy != "bbdpi_07" {
+		t.Fatalf("expected ByeDPIStrategy bbdpi_07, got %q", cfg.ByeDPIStrategy)
+	}
+	if cfg.WindowWidth != 1200 || cfg.WindowHeight != 760 {
+		t.Fatalf("expected window state 1200x760, got %dx%d", cfg.WindowWidth, cfg.WindowHeight)
+	}
+}
+
+

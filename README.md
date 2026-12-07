@@ -1,6 +1,6 @@
 # mwPWDTT_windows
 
-**mwPWDTT_windows** (`v1.6.0-st.27`) — расширенный Windows-форк клиента [luminescq/PWDTT](https://github.com/luminescq/PWDTT) (WireGuard поверх VK Звонков / TURN) с поддержкой **Per-App Split Tunneling**, **Userspace SOCKS5/HTTP-прокси для mihomo / Clash**, встроенной интеграцией **Zapret (`Flowseal/zapret-discord-youtube`, `winws2.exe`)** и **ByeDPI (`hufrea/byedpi`, `ciadpi.exe` + стратегии и ручная синхронизация с `ByeByeDPI`, мульти-SNI тестер, замер скорости у ТОП-N лучших стратегий, сортировка по тестам в `config.json`)** и расширенным системным треем Windows.
+**mwPWDTT_windows** (`v1.6.0-st.28`) — расширенный Windows-форк клиента [luminescq/PWDTT](https://github.com/luminescq/PWDTT) (WireGuard поверх VK Звонков / TURN) с поддержкой **Per-App Split Tunneling**, **Userspace SOCKS5/HTTP-прокси для mihomo / Clash**, встроенной интеграцией **Zapret (`Flowseal/zapret-discord-youtube`, `winws2.exe`)** и **ByeDPI (`hufrea/byedpi`, `ciadpi.exe` + стратегии и ручная синхронизация с `ByeByeDPI`, мульти-SNI тестер, замер скорости у ТОП-N лучших стратегий, сортировка по тестам в `config.json`)** и расширенным системным треем Windows.
 
 ---
 

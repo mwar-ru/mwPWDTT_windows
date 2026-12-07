@@ -499,6 +499,19 @@ export default function Connect() {
         if (bInfo.strategySort) {
           setByeDPISortRaw(bInfo.strategySort);
         }
+        const cur = settingsStore.get();
+        const nextStrat = bInfo.selected || cur.byedpiStrategy;
+        const nextSni = bInfo.sni || cur.byedpiSni;
+        if (
+          (nextStrat && nextStrat !== cur.byedpiStrategy) ||
+          (nextSni && nextSni !== cur.byedpiSni)
+        ) {
+          settingsStore.save({
+            ...cur,
+            byedpiStrategy: nextStrat,
+            byedpiSni: nextSni,
+          });
+        }
       }
       if (ext?.GetByeDPITestSummaries) {
         const bSumMap = await ext.GetByeDPITestSummaries();
@@ -780,11 +793,8 @@ export default function Connect() {
   const handleChangeByeDPIStrategy = async (nextStratId: string) => {
     setByeDPIStrategy(nextStratId);
     const curSettings = settingsStore.get();
-    const sumSni = byedpiSummaries[nextStratId]?.testedSni;
-    const nextSni = sumSni || curSettings.byedpiSni || byedpiSni;
-    if (sumSni) {
-      setByeDPISni(nextSni);
-    }
+    // Preserve the user's currently selected Fake SNI instead of overwriting it with historical testedSni.
+    const nextSni = byedpiSni || curSettings.byedpiSni || 'www.google.com';
     settingsStore.save({ ...curSettings, byedpiStrategy: nextStratId, byedpiSni: nextSni });
     const isActive = isByeDPI && (tunnelStore.get() === 'connected' || tunnelStore.get() === 'connecting');
     const presetName = byedpiStrategies.find(st => st.id === nextStratId)?.name || nextStratId;

@@ -16,7 +16,7 @@ import { EventsOn } from '../wailsjs/runtime/runtime';
 import { CheckUpdate, Connect as WailsConnect, Disconnect as WailsDisconnect } from '../wailsjs/go/backend/App';
 import { shouldNotifyUpdate } from './lib/utils/updateSkip';
 import { settingsStore, serverStore } from './lib/store';
-import { ZAPRET_SERVER_ID } from './lib/types';
+import { ZAPRET_SERVER_ID, BYEDPI_SERVER_ID } from './lib/types';
 import { splitTunnelApi } from './lib/splitTunnelApi';
 import { syncProxyModeOnStartup, enterProxyMode, leaveProxyMode } from './lib/utils/proxyModeGuard';
 
@@ -171,6 +171,32 @@ async function connectSelectedServer(): Promise<void> {
   const all = serverStore.getAll();
   const lastId = serverStore.getLastSelectedId();
   const s = settingsStore.get();
+
+  if (lastId === BYEDPI_SERVER_ID) {
+    tunnelStore.set('connecting');
+    logStore.clear();
+    try {
+      const bExt = (window as unknown as {
+        go?: { backend?: { App?: { GetByeDPIInfo?: () => Promise<{ selected?: string; sni?: string; customDir?: string; systemProxy?: boolean }> } } };
+      })?.go?.backend?.App;
+      const bInfo = await bExt?.GetByeDPIInfo?.().catch(() => undefined);
+      await WailsConnect({
+        mode: 'byedpi',
+        byedpiDir: bInfo?.customDir ?? (s.byedpiDir || ''),
+        byedpiStrategy: bInfo?.selected || s.byedpiStrategy || 'win_default',
+        byedpiSni: bInfo?.sni || s.byedpiSni || 'www.google.com',
+        byedpiSystemProxy: bInfo?.systemProxy ?? (s.byedpiSystemProxy !== false),
+        proxyMode: !!s.proxyMode,
+        proxyPort: s.proxyPort || 10808,
+      } as never);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      logStore.push('ERROR', msg);
+      toastStore.show(msg, 5000);
+      tunnelStore.set('idle');
+    }
+    return;
+  }
 
   const isZapretSelected =
     lastId === ZAPRET_SERVER_ID || (!lastId && all.length === 0) || (lastId != null && !all.some(srv => srv.id === lastId));
